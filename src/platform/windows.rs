@@ -566,7 +566,7 @@ fn dib_to_png_and_thumb(dib: &[u8]) -> Option<NormalizedDibImage> {
     }
     // Many Win32 GDI screenshots emit 32bpp DIBs with all-zero alpha bytes; treat as opaque.
     if bpp == 4 && !any_non_zero_alpha {
-        for chunk in rgba.chunks_exact_mut(4) {
+        for chunk in rgba.as_chunks_mut::<4>().0 {
             chunk[3] = 255;
         }
     }

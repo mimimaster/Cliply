@@ -357,10 +357,7 @@ fn expand_rgb_to_rgba(
         let row = frame
             .get(start..start.saturating_add(row_bytes))
             .ok_or_else(|| "RGB 行数据越界".to_string())?;
-        for chunk in row.chunks_exact(3) {
-            let (Some(&r), Some(&g), Some(&b)) = (chunk.first(), chunk.get(1), chunk.get(2)) else {
-                return Err("RGB 像素切片长度异常".to_string());
-            };
+        for &[r, g, b] in row.as_chunks::<3>().0 {
             out.extend_from_slice(&[r, g, b, 255]);
         }
     }
@@ -406,10 +403,7 @@ fn expand_gray_alpha_to_rgba(
         let row = frame
             .get(start..start.saturating_add(row_bytes))
             .ok_or_else(|| "灰度透明行数据越界".to_string())?;
-        for chunk in row.chunks_exact(2) {
-            let (Some(&g), Some(&a)) = (chunk.first(), chunk.get(1)) else {
-                return Err("灰度透明像素切片长度异常".to_string());
-            };
+        for &[g, a] in row.as_chunks::<2>().0 {
             out.extend_from_slice(&[g, g, g, a]);
         }
     }
