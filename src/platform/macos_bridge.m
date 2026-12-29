@@ -6,6 +6,7 @@
 #import <ImageIO/ImageIO.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
 #include <fcntl.h>
 #include <malloc/malloc.h>
@@ -797,10 +798,12 @@ void cliply_apply_window_material(void *ns_view_ptr, int enable_glass, double co
         static const void *kGlassInstalledKey = &kGlassInstalledKey;
         NSView *existing = objc_getAssociatedObject(window, kGlassInstalledKey);
         if (existing) {
-            if (@available(macOS 26.0, *)) {
-                Class glassBase = NSClassFromString(@"NSGlassEffectView");
-                if (glassBase && [existing isKindOfClass:glassBase]) {
-                    ((NSGlassEffectView *)existing).cornerRadius = (CGFloat)corner_radius;
+            Class glassBase = NSClassFromString(@"NSGlassEffectView");
+            if (glassBase != Nil && [existing isKindOfClass:glassBase]) {
+                SEL selCornerRadius = NSSelectorFromString(@"setCornerRadius:");
+                if ([existing respondsToSelector:selCornerRadius]) {
+                    ((void (*)(id, SEL, CGFloat))objc_msgSend)(
+                        existing, selCornerRadius, (CGFloat)corner_radius);
                 }
             }
             if (existing.layer) {
@@ -825,20 +828,26 @@ void cliply_apply_window_material(void *ns_view_ptr, int enable_glass, double co
 
         NSView *backdrop = nil;
         BOOL using_liquid_glass = NO;
-        if (@available(macOS 26.0, *)) {
-            Class glassCls = cliply_glass_backdrop_class();
-            if (glassCls != Nil) {
-                NSGlassEffectView *glass = [[glassCls alloc] initWithFrame:winitView.bounds];
-                glass.style = NSGlassEffectViewStyleRegular;
-                glass.cornerRadius = (CGFloat)corner_radius;
-                glass.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-                glass.wantsLayer = YES;
-                if (corner_radius > 0.0 && glass.layer) {
-                    glass.layer.cornerCurve = kCACornerCurveContinuous;
-                }
-                backdrop = glass;
-                using_liquid_glass = YES;
+        Class glassCls = cliply_glass_backdrop_class();
+        if (glassCls != Nil) {
+            NSView *glass = [[glassCls alloc] initWithFrame:winitView.bounds];
+            SEL selStyle = NSSelectorFromString(@"setStyle:");
+            if ([glass respondsToSelector:selStyle]) {
+                // NSGlassEffectViewStyleRegular == 0
+                ((void (*)(id, SEL, NSInteger))objc_msgSend)(glass, selStyle, 0);
             }
+            SEL selCornerRadius = NSSelectorFromString(@"setCornerRadius:");
+            if ([glass respondsToSelector:selCornerRadius]) {
+                ((void (*)(id, SEL, CGFloat))objc_msgSend)(
+                    glass, selCornerRadius, (CGFloat)corner_radius);
+            }
+            glass.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+            glass.wantsLayer = YES;
+            if (corner_radius > 0.0 && glass.layer) {
+                glass.layer.cornerCurve = kCACornerCurveContinuous;
+            }
+            backdrop = glass;
+            using_liquid_glass = YES;
         }
         if (!backdrop) {
             CliplyVisualEffectBackdropView *fx =
