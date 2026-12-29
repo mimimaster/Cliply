@@ -1,0 +1,519 @@
+#import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
+#import <Carbon/Carbon.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <Foundation/Foundation.h>
+#import <ImageIO/ImageIO.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <objc/runtime.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+static void cliply_write_str(char *buf, size_t cap, NSString *str) {
+    if (!buf || cap == 0) {
+        return;
+    }
+    const char *utf8 = str ? [str UTF8String] : "";
+    if (!utf8) {
+        utf8 = "";
+    }
+    size_t len = strlen(utf8);
+    if (len >= cap) {
+        len = cap - 1;
+    }
+    memcpy(buf, utf8, len);
+    buf[len] = '\0';
+}
+
+void cliply_free_buffer(uint8_t *ptr) {
+    if (ptr) {
+        free(ptr);
+    }
+}
+
+/// Checks macOS Accessibility permission without prompting repeatedly.
+int cliply_ax_is_trusted(void) {
+    return AXIsProcessTrusted() ? 1 : 0;
+}
+
+/// Prompts once via system options dictionary (does not loop).
+int cliply_ax_request_trust(void) {
+    NSDictionary *opts = @{(__bridge id)kAXTrustedCheckOptionPrompt : @YES};
+    return AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts) ? 1 : 0;
+}
+
+/// Attempts to query the screen-space origin (top-left CG coords) of the active
+/// text caret via the Accessibility API. Returns 1 on success, 0 on fallback.
+int cliply_ax_caret_point(double *out_x, double *out_y) {
+    if (!out_x || !out_y) {
+        return 0;
+    }
+    if (!AXIsProcessTrusted()) {
+        return 0;
+    }
+    @autoreleasepool {
+        AXUIElementRef system = AXUIElementCreateSystemWide();
+        if (!system) {
+            return 0;
+        }
+        CFTypeRef focusedVal = NULL;
+        AXError err = AXUIElementCopyAttributeValue(system, kAXFocusedUIElementAttribute, &focusedVal);
+        CFRelease(system);
+        if (err != kAXErrorSuccess || !focusedVal) {
+            return 0;
+        }
+        AXUIElementRef focused = (AXUIElementRef)focusedVal;
+        int ok = 0;
+
+        CFTypeRef rangeVal = NULL;
+        if (AXUIElementCopyAttributeValue(focused, kAXSelectedTextRangeAttribute, &rangeVal) == kAXErrorSuccess && rangeVal) {
+            CFTypeRef boundsVal = NULL;
+            if (AXUIElementCopyParameterizedAttributeValue(
+                    focused,
+                    kAXBoundsForRangeParameterizedAttribute,
+                    rangeVal,
+                    &boundsVal) == kAXErrorSuccess && boundsVal) {
+                CGRect rect = CGRectZero;
+                if (AXValueGetType((AXValueRef)boundsVal) == kAXValueTypeCGRect &&
+                    AXValueGetValue((AXValueRef)boundsVal, kAXValueTypeCGRect, &rect)) {
+                    if (isfinite(rect.origin.x) && isfinite(rect.origin.y) &&
+                        (rect.origin.x != 0.0 || rect.origin.y != 0.0)) {
+                        *out_x = rect.origin.x;
+                        *out_y = rect.origin.y + rect.size.height;
+                        ok = 1;
+                    }
+                }
+                CFRelease(boundsVal);
+            }
+            CFRelease(rangeVal);
+        }
+        CFRelease(focused);
+        return ok;
+    }
+}
+
+/// Posts a synthetic Cmd+V keystroke via Quartz Event Services.
+int cliply_post_cmd_v(void) {
+    if (!AXIsProcessTrusted()) {
+        return 0;
+    }
+    CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+    if (!source) {
+        return 0;
+    }
+    // Virtual keycode 9 is 'V' on ANSI/ISO US macOS keyboard layouts.
+    CGEventRef down = CGEventCreateKeyboardEvent(source, (CGKeyCode)kVK_ANSI_V, true);
+    CGEventRef up = CGEventCreateKeyboardEvent(source, (CGKeyCode)kVK_ANSI_V, false);
+    if (!down || !up) {
+        if (down) CFRelease(down);
+        if (up) CFRelease(up);
+        CFRelease(source);
+        return 0;
+    }
+    CGEventSetFlags(down, kCGEventFlagMaskCommand);
+    CGEventSetFlags(up, kCGEventFlagMaskCommand);
+    CGEventPost(kCGHIDEventTap, down);
+    CGEventPost(kCGHIDEventTap, up);
+    CFRelease(down);
+    CFRelease(up);
+    CFRelease(source);
+    return 1;
+}
+
+/// Encodes a CGImage to PNG bytes allocated with malloc.
+static int cliply_cgimage_to_png(CGImageRef image, uint8_t **out_png, size_t *out_len, uint32_t *out_w, uint32_t *out_h) {
+    if (!image || !out_png || !out_len) {
+        return -1;
+    }
+    NSMutableData *data = [NSMutableData data];
+    CFStringRef uti = (__bridge CFStringRef)UTTypePNG.identifier;
+    CGImageDestinationRef dest = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)data, uti, 1, NULL);
+    if (!dest) {
+        return -1;
+    }
+    CGImageDestinationAddImage(dest, image, NULL);
+    BOOL finalized = CGImageDestinationFinalize(dest);
+    CFRelease(dest);
+    if (!finalized || data.length == 0) {
+        return -1;
+    }
+    uint8_t *buf = (uint8_t *)malloc(data.length);
+    if (!buf) {
+        return -1;
+    }
+    memcpy(buf, data.bytes, data.length);
+    *out_png = buf;
+    *out_len = data.length;
+    if (out_w) *out_w = (uint32_t)CGImageGetWidth(image);
+    if (out_h) *out_h = (uint32_t)CGImageGetHeight(image);
+    return 0;
+}
+
+/// Downsamples encoded image bytes directly through ImageIO without decoding the
+/// full-resolution image into memory.
+int cliply_imageio_make_thumbnail(
+    const uint8_t *bytes,
+    size_t len,
+    uint32_t max_px,
+    uint8_t **out_png,
+    size_t *out_len,
+    uint32_t *out_w,
+    uint32_t *out_h
+) {
+    if (!bytes || len == 0 || max_px == 0 || !out_png || !out_len) {
+        return -1;
+    }
+    @autoreleasepool {
+        CFDataRef cfData = CFDataCreateWithBytesNoCopy(kCFAllocatorDefault, bytes, (CFIndex)len, kCFAllocatorNull);
+        if (!cfData) {
+            return -1;
+        }
+        NSDictionary *srcOpts = @{(__bridge id)kCGImageSourceShouldCache : @NO};
+        CGImageSourceRef src = CGImageSourceCreateWithData(cfData, (__bridge CFDictionaryRef)srcOpts);
+        CFRelease(cfData);
+        if (!src) {
+            return -1;
+        }
+        NSDictionary *thumbOpts = @{
+            (__bridge id)kCGImageSourceCreateThumbnailFromImageAlways : @YES,
+            (__bridge id)kCGImageSourceCreateThumbnailWithTransform : @YES,
+            (__bridge id)kCGImageSourceShouldCacheImmediately : @NO,
+            (__bridge id)kCGImageSourceShouldCache : @NO,
+            (__bridge id)kCGImageSourceThumbnailMaxPixelSize : @(max_px),
+        };
+        CGImageRef thumb = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)thumbOpts);
+        CFRelease(src);
+        if (!thumb) {
+            return -1;
+        }
+        int rc = cliply_cgimage_to_png(thumb, out_png, out_len, out_w, out_h);
+        CGImageRelease(thumb);
+        return rc;
+    }
+}
+
+/// Inspects encoded image dimensions without decoding pixel data.
+int cliply_imageio_image_size(const uint8_t *bytes, size_t len, uint32_t *out_w, uint32_t *out_h) {
+    if (!bytes || len == 0 || !out_w || !out_h) {
+        return -1;
+    }
+    @autoreleasepool {
+        CFDataRef cfData = CFDataCreateWithBytesNoCopy(kCFAllocatorDefault, bytes, (CFIndex)len, kCFAllocatorNull);
+        if (!cfData) {
+            return -1;
+        }
+        NSDictionary *srcOpts = @{(__bridge id)kCGImageSourceShouldCache : @NO};
+        CGImageSourceRef src = CGImageSourceCreateWithData(cfData, (__bridge CFDictionaryRef)srcOpts);
+        CFRelease(cfData);
+        if (!src) {
+            return -1;
+        }
+        CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, 0, NULL);
+        CFRelease(src);
+        if (!props) {
+            return -1;
+        }
+        NSNumber *w = ((__bridge NSDictionary *)props)[(__bridge id)kCGImagePropertyPixelWidth];
+        NSNumber *h = ((__bridge NSDictionary *)props)[(__bridge id)kCGImagePropertyPixelHeight];
+        int ok = (w && h && w.intValue > 0 && h.intValue > 0) ? 0 : -1;
+        if (ok == 0) {
+            *out_w = (uint32_t)w.unsignedIntValue;
+            *out_h = (uint32_t)h.unsignedIntValue;
+        }
+        CFRelease(props);
+        return ok;
+    }
+}
+
+/// Normalizes TIFF or other ImageIO-supported clipboard image data into PNG.
+int cliply_imageio_convert_to_png(
+    const uint8_t *bytes,
+    size_t len,
+    uint32_t max_dim,
+    uint8_t **out_png,
+    size_t *out_len,
+    uint32_t *out_w,
+    uint32_t *out_h
+) {
+    if (!bytes || len == 0 || !out_png || !out_len) {
+        return -1;
+    }
+    @autoreleasepool {
+        uint32_t w = 0, h = 0;
+        if (cliply_imageio_image_size(bytes, len, &w, &h) != 0) {
+            return -1;
+        }
+        if (w == 0 || h == 0 || (max_dim > 0 && (w > max_dim || h > max_dim))) {
+            return -2;
+        }
+        CFDataRef cfData = CFDataCreateWithBytesNoCopy(kCFAllocatorDefault, bytes, (CFIndex)len, kCFAllocatorNull);
+        if (!cfData) {
+            return -1;
+        }
+        NSDictionary *srcOpts = @{(__bridge id)kCGImageSourceShouldCache : @NO};
+        CGImageSourceRef src = CGImageSourceCreateWithData(cfData, (__bridge CFDictionaryRef)srcOpts);
+        CFRelease(cfData);
+        if (!src) {
+            return -1;
+        }
+        NSDictionary *opts = @{(__bridge id)kCGImageSourceShouldCache : @NO};
+        CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, (__bridge CFDictionaryRef)opts);
+        CFRelease(src);
+        if (!img) {
+            return -1;
+        }
+        int rc = cliply_cgimage_to_png(img, out_png, out_len, out_w, out_h);
+        CGImageRelease(img);
+        return rc;
+    }
+}
+
+/// Swizzles acceptsFirstMouse: on the winit view class so clicking the picker
+/// works immediately on the first click.
+static BOOL cliply_accepts_first_mouse(id self, SEL _cmd, NSEvent *event) {
+    (void)self;
+    (void)_cmd;
+    (void)event;
+    return YES;
+}
+
+void cliply_enable_first_mouse(void *ns_view_ptr) {
+    if (!ns_view_ptr) {
+        return;
+    }
+    NSView *view = (__bridge NSView *)ns_view_ptr;
+    Class cls = [view class];
+    SEL sel = @selector(acceptsFirstMouse:);
+    static const void *kKey = &kKey;
+    if (objc_getAssociatedObject(cls, kKey) != nil) {
+        return;
+    }
+    if (!class_addMethod(cls, sel, (IMP)cliply_accepts_first_mouse, "c@:@")) {
+        class_replaceMethod(cls, sel, (IMP)cliply_accepts_first_mouse, "c@:@");
+    }
+    objc_setAssociatedObject(cls, kKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+/// Presents a native save panel for PNG export. Returns 1 when a path is chosen.
+int cliply_save_png_panel(const char *default_name, char *out_path, size_t out_cap) {
+    if (!out_path || out_cap == 0) {
+        return 0;
+    }
+    @autoreleasepool {
+        NSSavePanel *panel = [NSSavePanel savePanel];
+        panel.canCreateDirectories = YES;
+        if (@available(macOS 11.0, *)) {
+            panel.allowedContentTypes = @[UTTypePNG];
+        }
+        if (default_name && default_name[0] != '\0') {
+            panel.nameFieldStringValue = [NSString stringWithUTF8String:default_name];
+        } else {
+            panel.nameFieldStringValue = @"cliply-image.png";
+        }
+        NSModalResponse resp = [panel runModal];
+        if (resp == NSModalResponseOK && panel.URL.path) {
+            cliply_write_str(out_path, out_cap, panel.URL.path);
+            return 1;
+        }
+        return 0;
+    }
+}
+
+/// Reveals a file in Finder without touching the source file.
+int cliply_reveal_in_finder(const char *path) {
+    if (!path || path[0] == '\0') {
+        return 0;
+    }
+    @autoreleasepool {
+        NSString *nsPath = [NSString stringWithUTF8String:path];
+        if (!nsPath) {
+            return 0;
+        }
+        NSURL *url = [NSURL fileURLWithPath:nsPath];
+        if (!url) {
+            return 0;
+        }
+        [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[url]];
+        return 1;
+    }
+}
+
+/// Opens a folder or file with the default macOS handler.
+int cliply_open_path(const char *path) {
+    if (!path || path[0] == '\0') {
+        return 0;
+    }
+    @autoreleasepool {
+        NSString *nsPath = [NSString stringWithUTF8String:path];
+        if (!nsPath) {
+            return 0;
+        }
+        NSURL *url = [NSURL fileURLWithPath:nsPath];
+        return url && [[NSWorkspace sharedWorkspace] openURL:url] ? 1 : 0;
+    }
+}
+
+/// Clamps a picker window (width x height, top-left CG screen coordinates) onto
+/// the visible frame of the display containing the anchor point.
+void cliply_clamp_picker_origin(
+    double anchor_x,
+    double anchor_y,
+    double win_w,
+    double win_h,
+    double *out_x,
+    double *out_y
+) {
+    if (!out_x || !out_y) {
+        return;
+    }
+    @autoreleasepool {
+        NSScreen *primary = [NSScreen screens].firstObject;
+        double primary_h = primary ? primary.frame.size.height : 900.0;
+
+        // Convert CG top-left point to AppKit bottom-left coordinates for screen matching.
+        NSPoint akPoint = NSMakePoint(anchor_x, primary_h - anchor_y);
+        NSScreen *target = nil;
+        for (NSScreen *screen in [NSScreen screens]) {
+            if (NSPointInRect(akPoint, screen.frame)) {
+                target = screen;
+                break;
+            }
+        }
+        if (!target) {
+            target = [NSScreen mainScreen] ?: primary;
+        }
+        if (!target) {
+            *out_x = anchor_x;
+            *out_y = anchor_y;
+            return;
+        }
+        NSRect vis = target.visibleFrame;
+        double vis_left = vis.origin.x;
+        double vis_right = vis.origin.x + vis.size.width;
+        double vis_top_cg = primary_h - (vis.origin.y + vis.size.height);
+        double vis_bottom_cg = primary_h - vis.origin.y;
+        double margin = 12.0;
+
+        double x = anchor_x + 8.0;
+        double y = anchor_y + 10.0;
+        if (x + win_w > vis_right - margin) {
+            x = vis_right - win_w - margin;
+        }
+        if (x < vis_left + margin) {
+            x = vis_left + margin;
+        }
+        if (y + win_h > vis_bottom_cg - margin) {
+            y = anchor_y - win_h - 10.0;
+        }
+        if (y + win_h > vis_bottom_cg - margin) {
+            y = vis_bottom_cg - win_h - margin;
+        }
+        if (y < vis_top_cg + margin) {
+            y = vis_top_cg + margin;
+        }
+        *out_x = x;
+        *out_y = y;
+    }
+}
+
+/// Lazy pasteboard image provider that holds ONLY the disk path to the PNG blob.
+/// Image bytes are read (and TIFF encoded only if requested by legacy apps) on demand
+/// inside an autorelease pool, preventing large images from sitting in RAM on copy.
+@interface CliplyLazyImageProvider : NSObject <NSPasteboardItemDataProvider>
+@property (nonatomic, copy) NSString *blobPath;
+@end
+
+static CliplyLazyImageProvider *g_active_lazy_provider = nil;
+
+@implementation CliplyLazyImageProvider
+
+- (void)pasteboard:(NSPasteboard *)pasteboard item:(NSPasteboardItem *)item provideDataForType:(NSPasteboardType)type {
+    (void)pasteboard;
+    @autoreleasepool {
+        if (!self.blobPath) {
+            return;
+        }
+        NSData *pngData = [NSData dataWithContentsOfFile:self.blobPath options:NSDataReadingMappedIfSafe error:nil];
+        if (!pngData || pngData.length == 0) {
+            return;
+        }
+        if ([type isEqualToString:NSPasteboardTypePNG]) {
+            [item setData:pngData forType:NSPasteboardTypePNG];
+            return;
+        }
+        if ([type isEqualToString:NSPasteboardTypeTIFF]) {
+            NSDictionary *srcOpts = @{(__bridge id)kCGImageSourceShouldCache : @NO};
+            CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)pngData, (__bridge CFDictionaryRef)srcOpts);
+            if (!src) {
+                return;
+            }
+            CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, (__bridge CFDictionaryRef)srcOpts);
+            CFRelease(src);
+            if (!img) {
+                return;
+            }
+            NSMutableData *tiffData = [NSMutableData data];
+            CFStringRef tiffUti = (__bridge CFStringRef)UTTypeTIFF.identifier;
+            CGImageDestinationRef dest = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)tiffData, tiffUti, 1, NULL);
+            if (dest) {
+                CGImageDestinationAddImage(dest, img, NULL);
+                if (CGImageDestinationFinalize(dest) && tiffData.length > 0) {
+                    [item setData:tiffData forType:NSPasteboardTypeTIFF];
+                }
+                CFRelease(dest);
+            }
+            CGImageRelease(img);
+        }
+    }
+}
+
+- (void)pasteboardFinishedWithDataProvider:(NSPasteboard *)pasteboard {
+    (void)pasteboard;
+    if (g_active_lazy_provider == self) {
+        g_active_lazy_provider = nil;
+    }
+}
+
+@end
+
+/// Publishes an image blob path to the general pasteboard lazily via
+/// `NSPasteboardItemDataProvider`. Returns 1 on success, 0 on failure.
+int cliply_write_lazy_image_to_pasteboard(
+    const char *blob_path,
+    const char *self_marker_uti,
+    int64_t *out_change_count
+) {
+    if (!blob_path || blob_path[0] == '\0' || !self_marker_uti || self_marker_uti[0] == '\0') {
+        return 0;
+    }
+    @autoreleasepool {
+        NSString *nsPath = [NSString stringWithUTF8String:blob_path];
+        NSString *markerType = [NSString stringWithUTF8String:self_marker_uti];
+        if (!nsPath || !markerType || ![[NSFileManager defaultManager] fileExistsAtPath:nsPath]) {
+            return 0;
+        }
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        [pb clearContents];
+
+        CliplyLazyImageProvider *provider = [[CliplyLazyImageProvider alloc] init];
+        provider.blobPath = nsPath;
+        g_active_lazy_provider = provider;
+
+        NSPasteboardItem *item = [[NSPasteboardItem alloc] init];
+        [item setData:[@"1" dataUsingEncoding:NSUTF8StringEncoding] forType:markerType];
+        [item setDataProvider:provider forTypes:@[NSPasteboardTypePNG, NSPasteboardTypeTIFF]];
+
+        BOOL ok = [pb writeObjects:@[item]];
+        if (!ok) {
+            if (g_active_lazy_provider == provider) {
+                g_active_lazy_provider = nil;
+            }
+            return 0;
+        }
+        if (out_change_count) {
+            *out_change_count = (int64_t)pb.changeCount;
+        }
+        return 1;
+    }
+}

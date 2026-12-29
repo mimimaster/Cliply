@@ -1,0 +1,72 @@
+[package]
+name = "cliply"
+version = "0.1.0"
+description = "Cliply — ultra-low-memory native macOS clipboard manager built with Rust + CPUI"
+edition = "2021"
+rust-version = "1.90"
+
+[lib]
+name = "cliply"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cliply"
+path = "src/main.rs"
+
+[dependencies]
+cpui = { version = "=0.4.3", features = ["png"] }
+cpui-desktop = "=0.4.3"
+cpui-icons = "0.4.3"
+cpui-render = "0.4.3"
+png = "0.18"
+rusqlite = "0.32"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = [
+  "std",
+  "NSArray",
+  "NSData",
+  "NSDictionary",
+  "NSGeometry",
+  "NSObject",
+  "NSString",
+  "NSURL",
+] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+  "std",
+  "libc",
+  "objc2-core-foundation",
+  "NSApplication",
+  "NSButton",
+  "NSControl",
+  "NSEvent",
+  "NSGraphics",
+  "NSImage",
+  "NSMenu",
+  "NSMenuItem",
+  "NSPasteboard",
+  "NSPasteboardItem",
+  "NSResponder",
+  "NSRunningApplication",
+  "NSSavePanel",
+  "NSScreen",
+  "NSStatusBar",
+  "NSStatusBarButton",
+  "NSStatusItem",
+  "NSView",
+  "NSWindow",
+  "NSWorkspace",
+] }
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"
+
+[profile.release]
+codegen-units = 1
+lto = true
+strip = "symbols"

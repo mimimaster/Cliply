@@ -1,0 +1,823 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+
+use cliply::contracts::{
+    AppSettings, CapturePayload, CaptureSnapshot, ClearScope, FilterKind, IngestOutcome,
+    IngestRejectReason, ItemKind, QueryRequest, SourceApp, IMAGE_MEMORY_CACHE_BUDGET_BYTES,
+    THUMB_MAX_PX,
+};
+use cliply::media::{
+    decode_png_to_bitmap_bounded, downsample_rgba_nearest_or_box, encode_rgba_png,
+    make_thumb_png_from_rgba, BoundedBitmapCache, MediaDecodeCounter,
+};
+use cliply::storage::settings::{load_settings, save_settings};
+use cliply::storage::ClipboardStore;
+use cpui::Bitmap;
+
+static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let pid = std::process::id();
+        let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("cliply-test-{label}-{pid}-{seq}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn text_snapshot(
+    plain: &str,
+    rtf: Option<Vec<u8>>,
+    html: Option<Vec<u8>>,
+    observed_at_ms: i64,
+    policy_epoch: u64,
+) -> CaptureSnapshot {
+    CaptureSnapshot {
+        change_count: observed_at_ms,
+        observed_at_ms,
+        source: SourceApp {
+            bundle_id: Some("com.apple.TextEdit".to_string()),
+            name: Some("TextEdit".to_string()),
+        },
+        payload: CapturePayload::Text {
+            plain: plain.to_string(),
+            rtf,
+            html,
+        },
+        policy_epoch,
+    }
+}
+
+fn query_all(store: &ClipboardStore, text: &str, filter: FilterKind) -> Vec<i64> {
+    store
+        .query(&QueryRequest {
+            request_id: 1,
+            text: text.to_string(),
+            filter,
+            offset: 0,
+            limit: 200,
+        })
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|it| it.id)
+        .collect()
+}
+
+fn make_solid_png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
+    let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+    for _ in 0..(w * h) {
+        pixels.extend_from_slice(&rgba);
+    }
+    encode_rgba_png(w, h, &pixels).unwrap()
+}
+
+#[test]
+fn ingest_dedup_pin_and_restart_persistence() {
+    let tmp = TempDir::new("ingest-dedup");
+    let store = ClipboardStore::open(tmp.path()).unwrap();
+    let epoch = store.policy_epoch();
+
+    // 1. Text
+    let text_id = match store
+        .ingest(
+            text_snapshot("hello world", None, None, 1_000, epoch),
+            epoch,
+        )
+        .unwrap()
+    {
+        IngestOutcome::Inserted { id, evicted } => {
+            assert_eq!(evicted, 0);
+            id
+        }
+        other => panic!("expected insert, got {other:?}"),
+    };
+
+    // Pin the text item
+    assert!(store.toggle_pin(text_id).unwrap());
+
+    // Dedup same text updates last_used_at_ms and preserves pinned
+    match store
+        .ingest(
+            text_snapshot("hello world", None, None, 5_000, epoch),
+            epoch,
+        )
+        .unwrap()
+    {
+        IngestOutcome::Deduplicated { id } => assert_eq!(id, text_id),
+        other => panic!("expected dedup, got {other:?}"),
+    }
+    let detail = store.detail(text_id).unwrap().unwrap();
+    assert!(detail.summary.pinned);
+    assert_eq!(detail.summary.last_used_at_ms, 5_000);
+    assert_eq!(detail.text.as_deref(), Some("hello world"));
+
+    // Same plain text with different RTF creates a distinct item
+    let rich_id = match store
+        .ingest(
+            text_snapshot(
+                "hello world",
+                Some(b"{\\rtf1 hello}".to_vec()),
+                None,
+                6_000,
+                epoch,
+            ),
+            epoch,
+        )
+        .unwrap()
+    {
+        IngestOutcome::Inserted { id, .. } => id,
+        other => panic!("expected distinct rich insert, got {other:?}"),
+    };
+    assert_ne!(rich_id, text_id);
+    let rich_detail = store.detail(rich_id).unwrap().unwrap();
+    assert!(rich_detail.summary.has_rich_format);
+    assert_eq!(
+        rich_detail.rtf_bytes.as_deref(),
+        Some(&b"{\\rtf1 hello}"[..])
+    );
+
+    // 2. Link
+    let link_id = match store
+        .ingest(
+            text_snapshot("https://example.com/cliply", None, None, 7_000, epoch),
+            epoch,
+        )
+        .unwrap()
+    {
+        IngestOutcome::Inserted { id, .. } => id,
+        other => panic!("expected link insert, got {other:?}"),
+    };
+    assert_eq!(
+        store.detail(link_id).unwrap().unwrap().summary.kind,
+        ItemKind::Link
+    );
+
+    // 3. Image with thumb
+    let img_png = make_solid_png(64, 32, [20, 120, 220, 255]);
+    let thumb_png = make_solid_png(32, 16, [20, 120, 220, 255]);
+    let img_id = match store
+        .ingest(
+            CaptureSnapshot {
+                change_count: 8_000,
+                observed_at_ms: 8_000,
+                source: SourceApp {
+                    bundle_id: Some("com.apple.Preview".to_string()),
+                    name: Some("Preview".to_string()),
+                },
+                payload: CapturePayload::Image {
+                    png: img_png.clone(),
+                    width: 64,
+                    height: 32,
+                    thumb_png: Some(thumb_png.clone()),
+                },
+                policy_epoch: epoch,
+            },
+            epoch,
+        )
+        .unwrap()
+    {
+        IngestOutcome::Inserted { id, .. } => id,
+        other => panic!("expected image insert, got {other:?}"),
+    };
+    let img_detail = store.detail(img_id).unwrap().unwrap();
+    assert_eq!(img_detail.summary.kind, ItemKind::Image);
+    assert_eq!(img_detail.summary.width, Some(64));
+    assert_eq!(img_detail.summary.height, Some(32));
+    assert!(img_detail.image_blob_path.as_ref().unwrap().exists());
+
+    // 4. Multi-file
+    let existing_file = tmp.path().join("exists.txt");
+    fs::write(&existing_file, b"ok").unwrap();
+    let missing_file = tmp.path().join("missing.txt");
+    let file_id = match store
+        .ingest(
+            CaptureSnapshot {
+                change_count: 9_000,
+                observed_at_ms: 9_000,
+                source: SourceApp {
+                    bundle_id: Some("com.apple.finder".to_string()),
+                    name: Some("Finder".to_string()),
+                },
+                payload: CapturePayload::Files {
+                    paths: vec![
+                        existing_file.to_string_lossy().into_owned(),
+                        missing_file.to_string_lossy().into_owned(),
+                    ],
+                },
+                policy_epoch: epoch,
+            },
+            epoch,
+        )
+        .unwrap()
+    {
+        IngestOutcome::Inserted { id, .. } => id,
+        other => panic!("expected file insert, got {other:?}"),
+    };
+    let file_detail = store.detail(file_id).unwrap().unwrap();
+    assert_eq!(file_detail.summary.kind, ItemKind::File);
+    assert_eq!(file_detail.summary.file_count, 2);
+    assert_eq!(file_detail.missing_files.len(), 1);
+
+    // Pinned item must sort first even though it is older than subsequent items
+    let ordered = query_all(&store, "", FilterKind::All);
+    assert_eq!(ordered.first().copied(), Some(text_id));
+    assert_eq!(ordered.get(1).copied(), Some(file_id));
+
+    // Filter checks
+    assert_eq!(query_all(&store, "", FilterKind::Pinned), vec![text_id]);
+    assert_eq!(query_all(&store, "", FilterKind::Image), vec![img_id]);
+    assert_eq!(query_all(&store, "", FilterKind::File), vec![file_id]);
+    let texts = query_all(&store, "", FilterKind::Text);
+    assert!(texts.contains(&text_id));
+    assert!(texts.contains(&rich_id));
+    assert!(texts.contains(&link_id));
+    assert_eq!(texts.len(), 3);
+
+    // Drop and reopen to verify restart persistence
+    drop(store);
+    let reopened = ClipboardStore::open(tmp.path()).unwrap();
+    let after_restart = query_all(&reopened, "", FilterKind::All);
+    assert_eq!(after_restart, ordered);
+    assert!(reopened.detail(text_id).unwrap().unwrap().summary.pinned);
+}
+
+#[test]
+fn search_cjk_mixed_and_special_like_chars() {
+    let tmp = TempDir::new("search");
+    let store = ClipboardStore::open(tmp.path()).unwrap();
+    let epoch = store.policy_epoch();
+
+    let id_cjk = match store
+        .ingest(
+            text_snapshot("你好世界，这是Cliply剪贴板测试", None, None, 1_000, epoch),
+            epoch,
+        )
+        .unwrap()
+    {
+        IngestOutcome::Inserted { id, .. } => id,
+        other => panic!("unexpected {other:?}"),
+    };
+
+    let id_pct = match store
+        .ingest(
+            text_snapshot("折扣 100%_完成 \\ 路径", None, None, 2_000, epoch),
+            epoch,
+        )
+        .unwrap()
+    {
+        IngestOutcome::Inserted { id, .. } => id,
+        other => panic!("unexpected {other:?}"),
+    };
+
+    let id_plain = match store
+        .ingest(
+            text_snapshot("折扣 100XY完成 路径", None, None, 3_000, epoch),
+            epoch,
+        )
+        .unwrap()
+    {
+        IngestOutcome::Inserted { id, .. } => id,
+        other => panic!("unexpected {other:?}"),
+    };
+
+    // 1-char Hanzi
+    assert_eq!(query_all(&store, "剪", FilterKind::All), vec![id_cjk]);
+    // 2-char Hanzi
+    assert_eq!(query_all(&store, "世界", FilterKind::All), vec![id_cjk]);
+    // Mixed CJK + ASCII (case-insensitive)
+    assert_eq!(
+        query_all(&store, "cliply剪贴板", FilterKind::All),
+        vec![id_cjk]
+    );
+    // Literal % and _ must NOT act as wildcards
+    assert_eq!(query_all(&store, "%", FilterKind::All), vec![id_pct]);
+    assert_eq!(query_all(&store, "_", FilterKind::All), vec![id_pct]);
+    assert_eq!(query_all(&store, "%_", FilterKind::All), vec![id_pct]);
+    assert_eq!(
+        query_all(&store, "100%_完成", FilterKind::All),
+        vec![id_pct]
+    );
+    assert_eq!(query_all(&store, "\\", FilterKind::All), vec![id_pct]);
+    assert!(!query_all(&store, "100%_完成", FilterKind::All).contains(&id_plain));
+}
+
+#[test]
+fn quota_single_limit_count_eviction_disk_eviction_and_all_pinned_block() {
+    let tmp = TempDir::new("quota");
+    let store = ClipboardStore::open(tmp.path()).unwrap();
+
+    // Configure small count cap (min sanitized is 20) and 1 MiB single item cap
+    let cfg = AppSettings {
+        max_items: 20,
+        max_item_mb: 1,
+        max_disk_mb: 32,
+        ..Default::default()
+    };
+    store.update_settings(cfg).unwrap();
+    let epoch = store.policy_epoch();
+
+    // Single-item size cap rejection
+    let oversized = "x".repeat(1024 * 1024 + 16);
+    match store
+        .ingest(text_snapshot(&oversized, None, None, 100, epoch), epoch)
+        .unwrap()
+    {
+        IngestOutcome::Rejected {
+            reason: IngestRejectReason::TooLarge,
+        } => {}
+        other => panic!("expected TooLarge, got {other:?}"),
+    }
+
+    // Count cap eviction (keep pinned item #1, evict oldest unpinned)
+    let pinned_id = match store
+        .ingest(
+            text_snapshot("keep-pinned", None, None, 1_000, epoch),
+            epoch,
+        )
+        .unwrap()
+    {
+        IngestOutcome::Inserted { id, .. } => id,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert!(store.toggle_pin(pinned_id).unwrap());
+
+    for i in 1..=22 {
+        let out = store
+            .ingest(
+                text_snapshot(&format!("entry-{i}"), None, None, 1_000 + i as i64, epoch),
+                epoch,
+            )
+            .unwrap();
+        match out {
+            IngestOutcome::Inserted { evicted, .. } => {
+                if i >= 20 {
+                    assert!(evicted >= 1, "expected eviction at item {i}");
+                }
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    let stats = store.stats().unwrap();
+    assert_eq!(stats.total_items, 20);
+    assert!(store.detail(pinned_id).unwrap().is_some());
+    // Verify "entry-1" specifically was evicted while "entry-22" exists
+    let surviving_titles: Vec<String> = store
+        .query(&QueryRequest {
+            request_id: 2,
+            text: String::new(),
+            filter: FilterKind::All,
+            offset: 0,
+            limit: 200,
+        })
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|it| it.title)
+        .collect();
+    assert!(!surviving_titles.iter().any(|t| t == "entry-1"));
+    assert!(!surviving_titles.iter().any(|t| t == "entry-2"));
+    assert!(!surviving_titles.iter().any(|t| t == "entry-3"));
+    assert!(surviving_titles.iter().any(|t| t == "entry-4"));
+    assert!(surviving_titles.iter().any(|t| t == "entry-22"));
+
+    // Disk quota eviction + all-pinned block
+    let disk_tmp = TempDir::new("disk-quota");
+    let disk_store = ClipboardStore::open(disk_tmp.path()).unwrap();
+    let disk_cfg = AppSettings {
+        max_items: 100,
+        max_item_mb: 20,
+        max_disk_mb: 32,
+        ..Default::default()
+    };
+    disk_store.update_settings(disk_cfg).unwrap();
+    let depoch = disk_store.policy_epoch();
+
+    let chunk_14mb = vec![b'A'; 14 * 1024 * 1024];
+    let chunk_14mb_b = vec![b'B'; 14 * 1024 * 1024];
+    let chunk_14mb_c = vec![b'C'; 14 * 1024 * 1024];
+
+    let a_id = match disk_store
+        .ingest(
+            text_snapshot("blob-a", Some(chunk_14mb.clone()), None, 1_000, depoch),
+            depoch,
+        )
+        .unwrap()
+    {
+        IngestOutcome::Inserted { id, .. } => id,
+        other => panic!("unexpected {other:?}"),
+    };
+    let b_id = match disk_store
+        .ingest(
+            text_snapshot("blob-b", Some(chunk_14mb_b.clone()), None, 2_000, depoch),
+            depoch,
+        )
+        .unwrap()
+    {
+        IngestOutcome::Inserted { id, .. } => id,
+        other => panic!("unexpected {other:?}"),
+    };
+    // Third 14 MiB item should evict oldest unpinned blob-a so total stays <= 32 MiB
+    match disk_store
+        .ingest(
+            text_snapshot("blob-c", Some(chunk_14mb_c), None, 3_000, depoch),
+            depoch,
+        )
+        .unwrap()
+    {
+        IngestOutcome::Inserted { evicted, .. } => assert_eq!(evicted, 1),
+        other => panic!("expected disk eviction insert, got {other:?}"),
+    }
+    assert!(disk_store.detail(a_id).unwrap().is_none());
+    assert!(disk_store.stats().unwrap().total_disk_bytes() <= 32 * 1024 * 1024);
+
+    // Pin both remaining 14 MiB items (total ~28 MiB)
+    let c_id = *query_all(&disk_store, "blob-c", FilterKind::All)
+        .first()
+        .unwrap();
+    assert!(disk_store.toggle_pin(b_id).unwrap());
+    assert!(disk_store.toggle_pin(c_id).unwrap());
+
+    // Also add a small unpinned item (2 MiB): trying to insert 14 MiB must STILL reject with QuotaBlockedByPinned
+    // without deleting the small unpinned item or leaving any orphan blob!
+    let small_id = match disk_store
+        .ingest(
+            text_snapshot(
+                "small",
+                Some(vec![b'S'; 2 * 1024 * 1024]),
+                None,
+                4_000,
+                depoch,
+            ),
+            depoch,
+        )
+        .unwrap()
+    {
+        IngestOutcome::Inserted { id, .. } => id,
+        other => panic!("unexpected {other:?}"),
+    };
+
+    let blobs_before = fs::read_dir(disk_tmp.path().join("blobs")).unwrap().count();
+    let chunk_14mb_d = vec![b'D'; 14 * 1024 * 1024];
+    match disk_store
+        .ingest(
+            text_snapshot("blob-d", Some(chunk_14mb_d), None, 5_000, depoch),
+            depoch,
+        )
+        .unwrap()
+    {
+        IngestOutcome::Rejected {
+            reason: IngestRejectReason::QuotaBlockedByPinned,
+        } => {}
+        other => panic!("expected QuotaBlockedByPinned, got {other:?}"),
+    }
+    let blobs_after = fs::read_dir(disk_tmp.path().join("blobs")).unwrap().count();
+    assert_eq!(blobs_before, blobs_after, "no orphan blob may remain");
+    assert!(disk_store.detail(small_id).unwrap().is_some());
+    assert_eq!(disk_store.gc_orphans().unwrap(), 0);
+}
+
+#[test]
+fn clear_scopes_purge_thumbs_and_gc_orphans() {
+    let tmp = TempDir::new("clear-gc");
+    let store = ClipboardStore::open(tmp.path()).unwrap();
+    let epoch = store.policy_epoch();
+    let now = 1_000_000_000_i64;
+
+    let pinned_recent = match store
+        .ingest(
+            text_snapshot("pinned-recent", None, None, now - 60_000, epoch),
+            epoch,
+        )
+        .unwrap()
+    {
+        IngestOutcome::Inserted { id, .. } => id,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert!(store.toggle_pin(pinned_recent).unwrap());
+
+    let id_2m = match store
+        .ingest(
+            text_snapshot("two-min-ago", None, None, now - 2 * 60_000, epoch),
+            epoch,
+        )
+        .unwrap()
+    {
+        IngestOutcome::Inserted { id, .. } => id,
+        other => panic!("unexpected {other:?}"),
+    };
+    let id_10m = match store
+        .ingest(
+            text_snapshot("ten-min-ago", None, None, now - 10 * 60_000, epoch),
+            epoch,
+        )
+        .unwrap()
+    {
+        IngestOutcome::Inserted { id, .. } => id,
+        other => panic!("unexpected {other:?}"),
+    };
+    let id_60m = match store
+        .ingest(
+            text_snapshot("sixty-min-ago", None, None, now - 60 * 60_000, epoch),
+            epoch,
+        )
+        .unwrap()
+    {
+        IngestOutcome::Inserted { id, .. } => id,
+        other => panic!("unexpected {other:?}"),
+    };
+
+    // Last 5 minutes clears only id_2m, preserving pinned_recent
+    assert_eq!(store.clear_at(ClearScope::Last5Minutes, now).unwrap(), 1);
+    assert!(store.detail(id_2m).unwrap().is_none());
+    assert!(store.detail(pinned_recent).unwrap().is_some());
+    assert!(store.detail(id_10m).unwrap().is_some());
+
+    // Last 15 minutes clears only id_10m
+    assert_eq!(store.clear_at(ClearScope::Last15Minutes, now).unwrap(), 1);
+    assert!(store.detail(id_10m).unwrap().is_none());
+    assert!(store.detail(id_60m).unwrap().is_some());
+    assert!(store.detail(pinned_recent).unwrap().is_some());
+
+    // Add an image + thumb to test purge_thumbs and gc_orphans
+    let img_png = make_solid_png(32, 32, [100, 150, 200, 255]);
+    let thumb_png = make_solid_png(16, 16, [100, 150, 200, 255]);
+    let img_id = match store
+        .ingest(
+            CaptureSnapshot {
+                change_count: now,
+                observed_at_ms: now,
+                source: SourceApp {
+                    bundle_id: None,
+                    name: None,
+                },
+                payload: CapturePayload::Image {
+                    png: img_png.clone(),
+                    width: 32,
+                    height: 32,
+                    thumb_png: Some(thumb_png.clone()),
+                },
+                policy_epoch: epoch,
+            },
+            epoch,
+        )
+        .unwrap()
+    {
+        IngestOutcome::Inserted { id, .. } => id,
+        other => panic!("unexpected {other:?}"),
+    };
+    let img_path = store
+        .detail(img_id)
+        .unwrap()
+        .unwrap()
+        .image_blob_path
+        .unwrap();
+
+    let freed = store.purge_thumbs().unwrap();
+    assert!(freed >= thumb_png.len() as u64);
+    assert!(img_path.exists(), "original image blob must remain");
+    assert_eq!(fs::read(&img_path).unwrap(), img_png);
+    assert!(store
+        .detail(img_id)
+        .unwrap()
+        .unwrap()
+        .summary
+        .thumb_path
+        .is_none());
+
+    // Plant orphan files in blobs/ and thumbs/
+    let orphan_blob = tmp.path().join("blobs").join("orphan.bin");
+    let orphan_thumb = tmp.path().join("thumbs").join("orphan.thumb.png");
+    fs::write(&orphan_blob, b"junk").unwrap();
+    fs::write(&orphan_thumb, b"junk").unwrap();
+
+    let removed = store.gc_orphans().unwrap();
+    assert_eq!(removed, 2);
+    assert!(!orphan_blob.exists());
+    assert!(!orphan_thumb.exists());
+    assert!(img_path.exists());
+
+    // AllUnpinned clears remaining unpinned items while preserving pinned_recent
+    assert_eq!(store.clear_at(ClearScope::AllUnpinned, now).unwrap(), 2);
+    assert!(store.detail(pinned_recent).unwrap().is_some());
+    assert!(store.detail(img_id).unwrap().is_none());
+}
+
+#[test]
+fn policy_epoch_stale_and_paused_rejections() {
+    let tmp = TempDir::new("policy");
+    let store = ClipboardStore::open(tmp.path()).unwrap();
+    let old_epoch = store.policy_epoch();
+
+    // Queue a snapshot captured before a privacy change
+    let stale_snap = text_snapshot("secret-value", None, None, 1_000, old_epoch);
+
+    let mut new_cfg = store.settings();
+    new_cfg
+        .ignored_bundle_ids
+        .push("com.example.secret".to_string());
+    store.update_settings(new_cfg).unwrap();
+    let new_epoch = store.policy_epoch();
+    assert!(new_epoch > old_epoch);
+
+    match store.ingest(stale_snap, new_epoch).unwrap() {
+        IngestOutcome::Rejected {
+            reason: IngestRejectReason::StalePolicy,
+        } => {}
+        other => panic!("expected StalePolicy, got {other:?}"),
+    }
+    assert_eq!(store.stats().unwrap().total_items, 0);
+
+    // Pause blocks ingestion
+    let mut paused_cfg = store.settings();
+    paused_cfg.paused = true;
+    store.update_settings(paused_cfg).unwrap();
+    let paused_epoch = store.policy_epoch();
+    match store
+        .ingest(
+            text_snapshot("while-paused", None, None, 2_000, paused_epoch),
+            paused_epoch,
+        )
+        .unwrap()
+    {
+        IngestOutcome::Rejected {
+            reason: IngestRejectReason::Paused,
+        } => {}
+        other => panic!("expected Paused, got {other:?}"),
+    }
+    assert_eq!(store.stats().unwrap().total_items, 0);
+}
+
+#[test]
+fn settings_atomic_permissions_and_corrupt_files_preserved() {
+    let tmp = TempDir::new("settings-corrupt");
+    let cfg_path = tmp.path().join("settings.json");
+
+    let s = AppSettings {
+        max_items: 321,
+        poll_interval_ms: 50,
+        ..Default::default()
+    }; // sanitized to 100
+    save_settings(&cfg_path, &s).unwrap();
+
+    #[cfg(unix)]
+    {
+        let mode = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let loaded = load_settings(&cfg_path).unwrap();
+    assert_eq!(loaded.max_items, 321);
+    assert_eq!(loaded.poll_interval_ms, 100);
+
+    // Corrupt settings file must return Err and stay intact on disk
+    let corrupt_json = b"{not valid json";
+    fs::write(&cfg_path, corrupt_json).unwrap();
+    assert!(load_settings(&cfg_path).is_err());
+    assert_eq!(fs::read(&cfg_path).unwrap(), corrupt_json);
+
+    // Corrupt SQLite database must return Err and stay intact on disk
+    let db_dir = tmp.path().join("bad-db");
+    fs::create_dir_all(&db_dir).unwrap();
+    let db_path = db_dir.join("cliply.db");
+    let corrupt_db = b"totally corrupted sqlite bytes";
+    fs::write(&db_path, corrupt_db).unwrap();
+    assert!(ClipboardStore::open(&db_dir).is_err());
+    assert_eq!(fs::read(&db_path).unwrap(), corrupt_db);
+}
+
+#[test]
+fn estimate_eviction_accuracy() {
+    let tmp = TempDir::new("estimate");
+    let store = ClipboardStore::open(tmp.path()).unwrap();
+    // Allow storing historical items first before simulating a stricter quota.
+    let mut initial = store.settings();
+    initial.retention_days = 365;
+    store.update_settings(initial).unwrap();
+    let epoch = store.policy_epoch();
+    let now = 100 * 86_400_000_i64;
+
+    // 1 pinned old item + 3 expired unpinned + 25 fresh unpinned
+    let pinned_old = match store
+        .ingest(
+            text_snapshot("pinned-old", None, None, now - 40 * 86_400_000, epoch),
+            epoch,
+        )
+        .unwrap()
+    {
+        IngestOutcome::Inserted { id, .. } => id,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert!(store.toggle_pin(pinned_old).unwrap());
+
+    for i in 0..3 {
+        let _ = store
+            .ingest(
+                text_snapshot(
+                    &format!("expired-{i}"),
+                    None,
+                    None,
+                    now - (35 + i) * 86_400_000,
+                    epoch,
+                ),
+                epoch,
+            )
+            .unwrap();
+    }
+    for i in 0..25 {
+        let _ = store
+            .ingest(
+                text_snapshot(&format!("fresh-{i}"), None, None, now - i * 1_000, epoch),
+                epoch,
+            )
+            .unwrap();
+    }
+
+    // Total = 29 (1 pinned + 3 expired + 25 fresh). With retention=30, max_items=20:
+    // 3 expired removed -> 26 remaining -> 6 oldest fresh unpinned removed -> 9 total evicted!
+    let estimate = store.estimate_eviction_at(20, 30, 1024, now).unwrap();
+    assert_eq!(estimate, 9);
+}
+
+#[test]
+fn bitmap_cache_budget_generation_and_media_helpers() {
+    let mut cache = BoundedBitmapCache::default();
+    assert_eq!(cache.budget_bytes(), IMAGE_MEMORY_CACHE_BUDGET_BYTES);
+    let gen0 = cache.generation();
+
+    // Each 1024x1024 RGBA bitmap = 4 MiB; inserting 3 must evict the LRU entry
+    let b1 = Bitmap::from_rgba(1024, 1024, vec![1u8; 1024 * 1024 * 4]).unwrap();
+    let b2 = Bitmap::from_rgba(1024, 1024, vec![2u8; 1024 * 1024 * 4]).unwrap();
+    let b3 = Bitmap::from_rgba(1024, 1024, vec![3u8; 1024 * 1024 * 4]).unwrap();
+
+    assert!(cache.insert_if_current(gen0, (1, 1024), b1));
+    assert!(cache.insert_if_current(gen0, (2, 1024), b2));
+    assert_eq!(cache.used_bytes(), 8 * 1024 * 1024);
+    assert_eq!(cache.len(), 2);
+
+    // Touch key 1 so key 2 becomes LRU
+    assert!(cache.get((1, 1024)).is_some());
+    assert!(cache.insert_if_current(gen0, (3, 1024), b3));
+    assert!(cache.used_bytes() <= IMAGE_MEMORY_CACHE_BUDGET_BYTES);
+    assert!(cache.get((1, 1024)).is_some());
+    assert!(cache.get((2, 1024)).is_none());
+    assert!(cache.get((3, 1024)).is_some());
+
+    // Reset generation clears cache and rejects late results from old generation
+    let gen1 = cache.reset_generation();
+    assert!(gen1 > gen0);
+    assert_eq!(cache.used_bytes(), 0);
+    assert_eq!(cache.len(), 0);
+    let late = Bitmap::from_rgba(64, 64, vec![9u8; 64 * 64 * 4]).unwrap();
+    assert!(!cache.insert_if_current(gen0, (99, 64), late.clone()));
+    assert!(cache.insert_if_current(gen1, (99, 64), late));
+    assert_eq!(cache.len(), 1);
+
+    // Media helpers: downsample + PNG encode + bounded decode + counter stays 0 in list queries
+    let src_rgba = vec![200u8; 384 * 192 * 4];
+    let (dw, dh, scaled) =
+        downsample_rgba_nearest_or_box(&src_rgba, 384, 192, THUMB_MAX_PX).unwrap();
+    assert_eq!((dw, dh), (192, 96));
+    assert_eq!(scaled.len(), (192 * 96 * 4) as usize);
+
+    let thumb_bytes = make_thumb_png_from_rgba(384, 192, &src_rgba, THUMB_MAX_PX).unwrap();
+    let decoded = decode_png_to_bitmap_bounded(&thumb_bytes).unwrap();
+    assert_eq!(decoded.size(), (192, 96));
+
+    // Reject oversized header (5000x5000) without allocating huge pixel buffers
+    let mut big_header_png = Vec::new();
+    big_header_png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+    big_header_png.extend_from_slice(&13u32.to_be_bytes());
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(b"IHDR");
+    ihdr.extend_from_slice(&5000u32.to_be_bytes());
+    ihdr.extend_from_slice(&5000u32.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    big_header_png.extend_from_slice(&ihdr);
+    big_header_png.extend_from_slice(&0u32.to_be_bytes());
+    assert!(decode_png_to_bitmap_bounded(&big_header_png).is_err());
+
+    let counter = MediaDecodeCounter::new();
+    let tmp = TempDir::new("list-decode-count");
+    let store = ClipboardStore::open(tmp.path()).unwrap();
+    let _ = query_all(&store, "", FilterKind::All);
+    assert_eq!(counter.full_image_decodes(), 0);
+}

@@ -1,0 +1,1026 @@
+use cpui::{Bitmap, Style, Ui};
+use cpui_icons::IconName;
+
+use crate::contracts::{
+    AppSettings, ClearScope, FilterKind, ItemDetail, ItemKind, ItemSummary, StorageStats,
+    TrayClickAction, THUMB_MAX_PX,
+};
+use crate::media::BoundedBitmapCache;
+use crate::ui::shared::{
+    empty_state, filter_bar, format_bytes, icon_for_kind, row_meta_line, status_banner,
+};
+use crate::ui::theme::{palette_for, InkPalette};
+
+pub const MANAGER_WIDTH: f64 = 860.0;
+pub const MANAGER_HEIGHT: f64 = 580.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ManagerTab {
+    #[default]
+    History,
+    Storage,
+    Privacy,
+}
+
+pub enum ManagerAction {
+    None,
+    QueryChanged,
+    SelectItem { id: i64 },
+    Copy { id: i64, plain_only: bool },
+    TogglePin { id: i64 },
+    Delete { id: i64 },
+    SaveImage { id: i64 },
+    RevealFile { path: String },
+    ClearScope { scope: ClearScope },
+    PurgeThumbs,
+    OpenDataDir,
+    UpdateSettings(AppSettings),
+    RequestAccessibility,
+    OpenAccessibilitySettings,
+    TogglePause,
+    RequestThumb { id: i64 },
+}
+
+pub struct ManagerState {
+    pub tab: ManagerTab,
+    pub query: String,
+    pub filter: FilterKind,
+    pub items: Vec<ItemSummary>,
+    pub total_count: usize,
+    pub selected_id: Option<i64>,
+    pub detail: Option<ItemDetail>,
+    pub preview_bitmap: Option<Bitmap>,
+    pub stats: StorageStats,
+    pub settings_draft: AppSettings,
+    pub new_bundle_id: String,
+    pub new_uti: String,
+    pub pending_clear_scope: Option<ClearScope>,
+    pub pending_eviction_preview: Option<usize>,
+    pub toast_message: Option<String>,
+    pub last_revision: u64,
+}
+
+impl ManagerState {
+    pub fn new(settings: AppSettings, stats: StorageStats) -> Self {
+        Self {
+            tab: ManagerTab::History,
+            query: String::new(),
+            filter: FilterKind::All,
+            items: Vec::new(),
+            total_count: 0,
+            selected_id: None,
+            detail: None,
+            preview_bitmap: None,
+            stats,
+            settings_draft: settings,
+            new_bundle_id: String::new(),
+            new_uti: String::new(),
+            pending_clear_scope: None,
+            pending_eviction_preview: None,
+            toast_message: None,
+            last_revision: 0,
+        }
+    }
+
+    pub fn apply_page(&mut self, items: Vec<ItemSummary>, total_count: usize, revision: u64) {
+        self.items = items;
+        self.total_count = total_count;
+        self.last_revision = revision;
+        if let Some(sel) = self.selected_id {
+            if !self.items.iter().any(|i| i.id == sel) {
+                self.selected_id = self.items.first().map(|i| i.id);
+                self.detail = None;
+                self.preview_bitmap = None;
+            }
+        } else {
+            self.selected_id = self.items.first().map(|i| i.id);
+        }
+    }
+
+    pub fn ui(
+        &mut self,
+        ui: &mut Ui<'_>,
+        thumbs: &mut BoundedBitmapCache,
+        ax_trusted: bool,
+        disk_warning: Option<&str>,
+    ) -> ManagerAction {
+        let p = palette_for(ui.theme().is_dark());
+        let mut action = ManagerAction::None;
+
+        if let Some(msg) = self.toast_message.take() {
+            let _ = ui.toast(msg);
+        }
+
+        ui.row().style(Style::row().fill().bg(p.s2)).children(|ui| {
+            // Left slim navigation rail (s1 tonal surface, zero borders)
+            ui.column()
+                .style(Style::column().w(176.0).h_fill().p(14.0).gap(6.0).bg(p.s1))
+                .children(|ui| {
+                    ui.row()
+                        .style(Style::row().items_center().gap(8.0).px(8.0).py(6.0))
+                        .children(|ui| {
+                            ui.icon(IconName::Clipboard).size(16.0).text_color(p.zhu);
+                            ui.text("Cliply").font_semibold().text_color(p.t1);
+                        });
+
+                    ui.spacer();
+                    nav_item(
+                        ui,
+                        p,
+                        &mut self.tab,
+                        ManagerTab::History,
+                        IconName::Clock,
+                        "历史与置顶",
+                    );
+                    nav_item(
+                        ui,
+                        p,
+                        &mut self.tab,
+                        ManagerTab::Storage,
+                        IconName::HardDrive,
+                        "存储与清理",
+                    );
+                    nav_item(
+                        ui,
+                        p,
+                        &mut self.tab,
+                        ManagerTab::Privacy,
+                        IconName::ShieldCheck,
+                        "隐私与通用",
+                    );
+                    ui.spacer();
+
+                    // Compact pause indicator at bottom of rail
+                    let pause_label = if self.settings_draft.paused {
+                        "恢复记录"
+                    } else {
+                        "暂停记录"
+                    };
+                    let pause_icon = if self.settings_draft.paused {
+                        IconName::Play
+                    } else {
+                        IconName::Pause
+                    };
+                    if ui
+                        .button(pause_label)
+                        .icon(pause_icon)
+                        .ghost()
+                        .small()
+                        .clicked()
+                    {
+                        action = ManagerAction::TogglePause;
+                    }
+                });
+
+            // Main content region
+            match self.tab {
+                ManagerTab::History => {
+                    let a = self.render_history_tab(ui, p, thumbs, disk_warning);
+                    if !matches!(a, ManagerAction::None) {
+                        action = a;
+                    }
+                }
+                ManagerTab::Storage => {
+                    let a = self.render_storage_tab(ui, p);
+                    if !matches!(a, ManagerAction::None) {
+                        action = a;
+                    }
+                }
+                ManagerTab::Privacy => {
+                    let a = self.render_privacy_tab(ui, p, ax_trusted);
+                    if !matches!(a, ManagerAction::None) {
+                        action = a;
+                    }
+                }
+            }
+        });
+
+        action
+    }
+
+    fn render_history_tab(
+        &mut self,
+        ui: &mut Ui<'_>,
+        p: InkPalette,
+        thumbs: &mut BoundedBitmapCache,
+        disk_warning: Option<&str>,
+    ) -> ManagerAction {
+        let mut action = ManagerAction::None;
+        let mut thumb_req: Option<i64> = None;
+
+        // Middle list column (s2)
+        ui.column()
+            .style(Style::column().w(310.0).h_fill().p(12.0).gap(8.0).bg(p.s2))
+            .children(|ui| {
+                // Search row
+                ui.row()
+                    .style(
+                        Style::row()
+                            .w_fill()
+                            .items_center()
+                            .gap(6.0)
+                            .px(10.0)
+                            .py(6.0)
+                            .bg(p.s3)
+                            .rounded(8.0),
+                    )
+                    .children(|ui| {
+                        ui.icon(IconName::Search).size(14.0).text_color(p.t3);
+                        let resp = ui
+                            .text_input(&mut self.query)
+                            .placeholder("搜索历史内容…")
+                            .unframed()
+                            .w_fill()
+                            .response();
+                        if resp.changed() {
+                            action = ManagerAction::QueryChanged;
+                        }
+                    });
+
+                if filter_bar(ui, &mut self.filter) {
+                    action = ManagerAction::QueryChanged;
+                }
+
+                if let Some(warn) = disk_warning {
+                    status_banner(ui, p, IconName::Warning, warn, true);
+                }
+
+                // Batch clear bar (inline confirmation, zero nested modals)
+                ui.row()
+                    .style(Style::row().w_fill().items_center().justify_between())
+                    .children(|ui| {
+                        ui.text(format!("{} 条结果", self.total_count))
+                            .text_sm()
+                            .text_color(p.t3);
+                        if let Some(scope) = self.pending_clear_scope {
+                            ui.row()
+                                .style(Style::row().items_center().gap(4.0))
+                                .children(|ui| {
+                                    if ui
+                                        .button(format!("确认清{}", scope.label_zh()))
+                                        .danger()
+                                        .small()
+                                        .clicked()
+                                    {
+                                        self.pending_clear_scope = None;
+                                        action = ManagerAction::ClearScope { scope };
+                                    }
+                                    if ui.button("取消").ghost().small().clicked() {
+                                        self.pending_clear_scope = None;
+                                    }
+                                });
+                        } else {
+                            ui.row()
+                                .style(Style::row().items_center().gap(2.0))
+                                .children(|ui| {
+                                    if ui
+                                        .button("5分")
+                                        .ghost()
+                                        .small()
+                                        .tooltip("清理近 5 分钟非置顶")
+                                        .clicked()
+                                    {
+                                        self.pending_clear_scope = Some(ClearScope::Last5Minutes);
+                                    }
+                                    if ui
+                                        .button("15分")
+                                        .ghost()
+                                        .small()
+                                        .tooltip("清理近 15 分钟非置顶")
+                                        .clicked()
+                                    {
+                                        self.pending_clear_scope = Some(ClearScope::Last15Minutes);
+                                    }
+                                    if ui
+                                        .button("清空")
+                                        .ghost()
+                                        .small()
+                                        .tooltip("清空全部非置顶")
+                                        .clicked()
+                                    {
+                                        self.pending_clear_scope = Some(ClearScope::AllUnpinned);
+                                    }
+                                });
+                        }
+                    });
+
+                // Virtual list
+                if self.items.is_empty() {
+                    empty_state(
+                        ui,
+                        p,
+                        IconName::Clipboard,
+                        "没有匹配记录",
+                        "复制内容后会自动收录",
+                    );
+                } else {
+                    let selected_id = self.selected_id;
+                    let mut picked: Option<i64> = None;
+                    ui.list(self.items.len())
+                        .row_height(56.0)
+                        .fill()
+                        .row_key(|row| self.items.get(row).map_or(row as i64, |i| i.id))
+                        .show(|ui, row| {
+                            let Some(item) = self.items.get(row) else {
+                                return;
+                            };
+                            let active = selected_id == Some(item.id);
+                            let thumb_bmp = if item.kind == ItemKind::Image {
+                                match thumbs.get((item.id, THUMB_MAX_PX)) {
+                                    Some(b) => Some(b),
+                                    None => {
+                                        if thumb_req.is_none() && item.thumb_path.is_some() {
+                                            thumb_req = Some(item.id);
+                                        }
+                                        None
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                            let (_, resp) = ui
+                                .row()
+                                .style(
+                                    Style::row()
+                                        .w_fill()
+                                        .h(52.0)
+                                        .items_center()
+                                        .gap(10.0)
+                                        .px(10.0)
+                                        .rounded(8.0)
+                                        .bg(if active { p.zhu_wash } else { p.s2 }),
+                                )
+                                .hover(move |s| {
+                                    s.bg(if active { p.zhu_wash } else { p.hover_wash })
+                                })
+                                .children_with_response(|ui| {
+                                    if let Some(ref bmp) = thumb_bmp {
+                                        ui.image(bmp).size(34.0, 34.0);
+                                    } else {
+                                        ui.icon(icon_for_kind(item.kind))
+                                            .size(15.0)
+                                            .text_color(if active { p.zhu } else { p.t2 });
+                                    }
+                                    ui.column()
+                                        .style(Style::column().w_fill().gap(2.0))
+                                        .children(|ui| {
+                                            ui.text(item.title.as_str())
+                                                .text_color(p.t1)
+                                                .truncate();
+                                            ui.text(row_meta_line(item))
+                                                .text_sm()
+                                                .text_color(p.t3)
+                                                .truncate();
+                                        });
+                                    if item.pinned {
+                                        ui.icon(IconName::Pin).size(12.0).text_color(p.zhu);
+                                    }
+                                });
+                            if resp.clicked() {
+                                picked = Some(item.id);
+                            }
+                        });
+                    if let Some(id) = picked {
+                        self.selected_id = Some(id);
+                        action = ManagerAction::SelectItem { id };
+                    }
+                }
+            });
+
+        // Right detail preview column (s3 elevated tonal surface, zero outer card)
+        ui.column()
+            .style(Style::column().w_fill().h_fill().p(20.0).gap(14.0).bg(p.s3))
+            .children(|ui| {
+                let Some(ref detail) = self.detail else {
+                    empty_state(
+                        ui,
+                        p,
+                        IconName::Eye,
+                        "选择一条记录查看详情",
+                        "预览按需解码，关闭窗口即刻释放内存",
+                    );
+                    return;
+                };
+                let s = &detail.summary;
+
+                // Header metadata + actions
+                ui.row()
+                    .style(Style::row().w_fill().items_center().justify_between())
+                    .children(|ui| {
+                        ui.row()
+                            .style(Style::row().items_center().gap(8.0))
+                            .children(|ui| {
+                                ui.icon(icon_for_kind(s.kind)).size(16.0).text_color(p.zhu);
+                                ui.text(s.kind.label_zh()).font_semibold().text_color(p.t1);
+                                if let Some(ref src) = s.source_name {
+                                    ui.text(src.as_str()).text_sm().text_color(p.t3);
+                                }
+                            });
+                        ui.text(format_bytes(s.byte_size))
+                            .text_sm()
+                            .text_color(p.t3);
+                    });
+
+                // Content preview area
+                ui.column()
+                    .style(Style::column().fill().p(14.0).rounded(10.0).bg(p.s2))
+                    .children(|ui| match s.kind {
+                        ItemKind::Image => {
+                            if let (Some(w), Some(h)) = (s.width, s.height) {
+                                ui.text(format!("分辨率 {w} × {h} px"))
+                                    .text_sm()
+                                    .text_color(p.t3);
+                            }
+                            if let Some(ref bmp) = self.preview_bitmap {
+                                ui.image(bmp).size(320.0, 320.0);
+                            } else {
+                                ui.text("正在按可视尺寸解码预览…")
+                                    .text_sm()
+                                    .text_color(p.t3);
+                            }
+                        }
+                        ItemKind::File => {
+                            ui.scroll().fill().children(|ui| {
+                                for fp in &detail.file_paths {
+                                    let missing = detail.missing_files.contains(fp);
+                                    ui.row()
+                                        .style(
+                                            Style::row()
+                                                .w_fill()
+                                                .items_center()
+                                                .justify_between()
+                                                .py(4.0)
+                                                .gap(8.0),
+                                        )
+                                        .children(|ui| {
+                                            ui.text(fp.as_str())
+                                                .text_sm()
+                                                .text_color(if missing { p.danger } else { p.t1 })
+                                                .truncate();
+                                            if missing {
+                                                ui.text("已失效").text_sm().text_color(p.danger);
+                                            } else if ui
+                                                .button("在 Finder 中显示")
+                                                .ghost()
+                                                .small()
+                                                .clicked()
+                                            {
+                                                action =
+                                                    ManagerAction::RevealFile { path: fp.clone() };
+                                            }
+                                        });
+                                }
+                            });
+                        }
+                        ItemKind::Text | ItemKind::Link => {
+                            let body = detail.text.as_deref().unwrap_or("");
+                            ui.scroll().fill().children(|ui| {
+                                ui.text(body).text_color(p.t1);
+                            });
+                        }
+                    });
+
+                // Bottom action strip
+                ui.row()
+                    .style(Style::row().w_fill().items_center().gap(8.0))
+                    .children(|ui| {
+                        if ui
+                            .button("复制")
+                            .icon(IconName::Copy)
+                            .primary()
+                            .small()
+                            .clicked()
+                        {
+                            action = ManagerAction::Copy {
+                                id: s.id,
+                                plain_only: false,
+                            };
+                        }
+                        if matches!(s.kind, ItemKind::Text | ItemKind::Link)
+                            && ui.button("纯文本复制").small().clicked()
+                        {
+                            action = ManagerAction::Copy {
+                                id: s.id,
+                                plain_only: true,
+                            };
+                        }
+                        let pin_text = if s.pinned { "取消置顶" } else { "置顶" };
+                        let pin_icon = if s.pinned {
+                            IconName::PinOff
+                        } else {
+                            IconName::Pin
+                        };
+                        if ui.button(pin_text).icon(pin_icon).ghost().small().clicked() {
+                            action = ManagerAction::TogglePin { id: s.id };
+                        }
+                        if s.kind == ItemKind::Image
+                            && ui
+                                .button("另存为…")
+                                .icon(IconName::Save)
+                                .ghost()
+                                .small()
+                                .clicked()
+                        {
+                            action = ManagerAction::SaveImage { id: s.id };
+                        }
+                        ui.spacer();
+                        if ui
+                            .button("删除")
+                            .icon(IconName::Trash)
+                            .danger()
+                            .small()
+                            .clicked()
+                        {
+                            action = ManagerAction::Delete { id: s.id };
+                        }
+                    });
+            });
+
+        if matches!(action, ManagerAction::None) {
+            if let Some(id) = thumb_req {
+                return ManagerAction::RequestThumb { id };
+            }
+        }
+        action
+    }
+
+    fn render_storage_tab(&mut self, ui: &mut Ui<'_>, p: InkPalette) -> ManagerAction {
+        let mut action = ManagerAction::None;
+        let mut dirty = false;
+
+        ui.column()
+            .style(Style::column().fill().p(24.0).gap(18.0).bg(p.s3))
+            .children(|ui| {
+                ui.text("存储与清理").font_semibold().text_color(p.t1);
+
+                // Clean tonal stats row (no bordered cards)
+                ui.row()
+                    .style(Style::row().w_fill().gap(12.0))
+                    .children(|ui| {
+                        stat_tile(ui, p, "总记录", format!("{} 条", self.stats.total_items));
+                        stat_tile(ui, p, "置顶保护", format!("{} 条", self.stats.pinned_items));
+                        stat_tile(ui, p, "图片数量", format!("{} 张", self.stats.image_items));
+                        stat_tile(
+                            ui,
+                            p,
+                            "总磁盘占用",
+                            format_bytes(self.stats.total_disk_bytes()),
+                        );
+                    });
+
+                // Capture type switches
+                ui.column()
+                    .style(
+                        Style::column()
+                            .w_fill()
+                            .p(14.0)
+                            .gap(10.0)
+                            .bg(p.s2)
+                            .rounded(10.0),
+                    )
+                    .children(|ui| {
+                        ui.text("采集内容类型").font_medium().text_color(p.t2);
+                        if ui
+                            .switch(&mut self.settings_draft.save_text, "保存文本与链接")
+                            .changed()
+                        {
+                            dirty = true;
+                        }
+                        if ui
+                            .switch(
+                                &mut self.settings_draft.save_images,
+                                "保存图片与截图（原件落盘，列表仅解码缩略图）",
+                            )
+                            .changed()
+                        {
+                            dirty = true;
+                        }
+                        if ui
+                            .switch(
+                                &mut self.settings_draft.save_files,
+                                "保存文件引用（绝不复制文件实体）",
+                            )
+                            .changed()
+                        {
+                            dirty = true;
+                        }
+                    });
+
+                // Quota limits
+                ui.column()
+                    .style(
+                        Style::column()
+                            .w_fill()
+                            .p(14.0)
+                            .gap(10.0)
+                            .bg(p.s2)
+                            .rounded(10.0),
+                    )
+                    .children(|ui| {
+                        ui.text("容量与过期护栏（仅淘汰非置顶记录）")
+                            .font_medium()
+                            .text_color(p.t2);
+                        ui.row()
+                            .style(Style::row().w_fill().items_center().justify_between())
+                            .children(|ui| {
+                                ui.text("非置顶最大条数").text_color(p.t1);
+                                let mut v = self.settings_draft.max_items as f64;
+                                if ui
+                                    .select(
+                                        &mut v,
+                                        &[
+                                            (100.0, "100 条"),
+                                            (300.0, "300 条"),
+                                            (500.0, "500 条"),
+                                            (1000.0, "1000 条"),
+                                            (2000.0, "2000 条"),
+                                        ],
+                                    )
+                                    .changed()
+                                {
+                                    self.settings_draft.max_items = v as usize;
+                                    dirty = true;
+                                }
+                            });
+                        ui.row()
+                            .style(Style::row().w_fill().items_center().justify_between())
+                            .children(|ui| {
+                                ui.text("保留天数").text_color(p.t1);
+                                let mut d = self.settings_draft.retention_days;
+                                if ui
+                                    .select(
+                                        &mut d,
+                                        &[
+                                            (7, "7 天"),
+                                            (14, "14 天"),
+                                            (30, "30 天"),
+                                            (90, "90 天"),
+                                            (365, "365 天"),
+                                        ],
+                                    )
+                                    .changed()
+                                {
+                                    self.settings_draft.retention_days = d;
+                                    dirty = true;
+                                }
+                            });
+                        ui.row()
+                            .style(Style::row().w_fill().items_center().justify_between())
+                            .children(|ui| {
+                                ui.text("总磁盘上限").text_color(p.t1);
+                                let mut mb = self.settings_draft.max_disk_mb;
+                                if ui
+                                    .select(
+                                        &mut mb,
+                                        &[
+                                            (128, "128 MB"),
+                                            (256, "256 MB"),
+                                            (512, "512 MB"),
+                                            (1024, "1 GB"),
+                                            (2048, "2 GB"),
+                                        ],
+                                    )
+                                    .changed()
+                                {
+                                    self.settings_draft.max_disk_mb = mb;
+                                    dirty = true;
+                                }
+                            });
+                        ui.row()
+                            .style(Style::row().w_fill().items_center().justify_between())
+                            .children(|ui| {
+                                ui.text("单条大小上限").text_color(p.t1);
+                                let mut item_mb = self.settings_draft.max_item_mb;
+                                if ui
+                                    .select(
+                                        &mut item_mb,
+                                        &[(5, "5 MB"), (10, "10 MB"), (20, "20 MB"), (50, "50 MB")],
+                                    )
+                                    .changed()
+                                {
+                                    self.settings_draft.max_item_mb = item_mb;
+                                    dirty = true;
+                                }
+                            });
+                        if let Some(evict_n) = self.pending_eviction_preview {
+                            if evict_n > 0 {
+                                status_banner(
+                                    ui,
+                                    p,
+                                    IconName::Info,
+                                    &format!("当前配额预计清理 {evict_n} 条旧记录"),
+                                    false,
+                                );
+                            }
+                        }
+                    });
+
+                // Maintenance actions
+                ui.row()
+                    .style(Style::row().w_fill().items_center().gap(10.0))
+                    .children(|ui| {
+                        if ui
+                            .button("清理缩略图缓存")
+                            .icon(IconName::Refresh)
+                            .small()
+                            .clicked()
+                        {
+                            action = ManagerAction::PurgeThumbs;
+                        }
+                        if ui
+                            .button("打开数据目录")
+                            .icon(IconName::FolderOpen)
+                            .ghost()
+                            .small()
+                            .clicked()
+                        {
+                            action = ManagerAction::OpenDataDir;
+                        }
+                        ui.text(format!(
+                            "原件 {} · 缩略图 {} · 数据库 {}",
+                            format_bytes(self.stats.blobs_bytes),
+                            format_bytes(self.stats.thumbs_bytes),
+                            format_bytes(self.stats.db_bytes),
+                        ))
+                        .text_sm()
+                        .text_color(p.t3);
+                    });
+            });
+
+        if dirty {
+            return ManagerAction::UpdateSettings(self.settings_draft.clone());
+        }
+        action
+    }
+
+    fn render_privacy_tab(
+        &mut self,
+        ui: &mut Ui<'_>,
+        p: InkPalette,
+        ax_trusted: bool,
+    ) -> ManagerAction {
+        let mut action = ManagerAction::None;
+        let mut dirty = false;
+
+        ui.scroll()
+            .fill()
+            .style(Style::column().fill().p(24.0).gap(16.0).bg(p.s3))
+            .children(|ui| {
+                ui.text("隐私与通用").font_semibold().text_color(p.t1);
+
+                // General behavior & shortcuts
+                ui.column()
+                    .style(Style::column().w_fill().p(14.0).gap(10.0).bg(p.s2).rounded(10.0))
+                    .children(|ui| {
+                        ui.text("通用与快捷键").font_medium().text_color(p.t2);
+                        ui.row()
+                            .style(Style::row().w_fill().items_center().justify_between().gap(10.0))
+                            .children(|ui| {
+                                ui.text("快选弹窗快捷键").text_color(p.t1);
+                                let resp = ui
+                                    .text_input(&mut self.settings_draft.picker_shortcut)
+                                    .w(180.0)
+                                    .response();
+                                if resp.submitted() {
+                                    dirty = true;
+                                }
+                            });
+                        ui.row()
+                            .style(Style::row().w_fill().items_center().justify_between().gap(10.0))
+                            .children(|ui| {
+                                ui.text("管理面板快捷键").text_color(p.t1);
+                                let resp = ui
+                                    .text_input(&mut self.settings_draft.manager_shortcut)
+                                    .w(180.0)
+                                    .response();
+                                if resp.submitted() {
+                                    dirty = true;
+                                }
+                            });
+                        ui.row()
+                            .style(Style::row().w_fill().items_center().justify_between())
+                            .children(|ui| {
+                                ui.text("菜单栏左键点击").text_color(p.t1);
+                                let mut act = self.settings_draft.tray_click;
+                                if ui.select(
+                                    &mut act,
+                                    &[
+                                        (TrayClickAction::Picker, "打开快选弹窗"),
+                                        (TrayClickAction::Manager, "打开管理面板"),
+                                    ],
+                                ).changed() {
+                                    self.settings_draft.tray_click = act;
+                                    dirty = true;
+                                }
+                            });
+                        if ui.switch(&mut self.settings_draft.auto_paste, "回车自动粘贴到上一个应用").changed() {
+                            dirty = true;
+                        }
+                        if ui.switch(&mut self.settings_draft.prefer_plain_text, "默认以纯文本无格式粘贴").changed() {
+                            dirty = true;
+                        }
+                        if ui.switch(&mut self.settings_draft.launch_at_login, "登录 macOS 时自动启动").changed() {
+                            dirty = true;
+                        }
+                        if ui.button("应用快捷键").ghost().small().clicked() {
+                            dirty = true;
+                        }
+                    });
+
+                // Accessibility permission block (zero screen recording permission!)
+                ui.column()
+                    .style(Style::column().w_fill().p(14.0).gap(8.0).bg(p.s2).rounded(10.0))
+                    .children(|ui| {
+                        ui.row()
+                            .style(Style::row().w_fill().items_center().justify_between())
+                            .children(|ui| {
+                                ui.row()
+                                    .style(Style::row().items_center().gap(6.0))
+                                    .children(|ui| {
+                                        ui.icon(if ax_trusted {
+                                            IconName::ShieldCheck
+                                        } else {
+                                            IconName::Lock
+                                        })
+                                        .size(15.0)
+                                        .text_color(if ax_trusted { p.pine } else { p.zhu });
+                                        ui.text(if ax_trusted {
+                                            "辅助功能已授权（支持自动粘贴）"
+                                        } else {
+                                            "辅助功能未授权（降级为仅复制）"
+                                        })
+                                        .text_color(p.t1);
+                                    });
+                                if !ax_trusted {
+                                    ui.row().style(Style::row().gap(6.0)).children(|ui| {
+                                        if ui.button("请求授权").small().clicked() {
+                                            action = ManagerAction::RequestAccessibility;
+                                        }
+                                        if ui.button("打开设置").ghost().small().clicked() {
+                                            action = ManagerAction::OpenAccessibilitySettings;
+                                        }
+                                    });
+                                }
+                            });
+                        ui.text("Cliply 纯本地运行、零联网、零屏幕录制权限。")
+                            .text_sm()
+                            .text_color(p.t3);
+                    });
+
+                // Ignored apps
+                ui.column()
+                    .style(Style::column().w_fill().p(14.0).gap(8.0).bg(p.s2).rounded(10.0))
+                    .children(|ui| {
+                        ui.text("忽略应用（Bundle ID，默认屏蔽密码管理器）")
+                            .font_medium()
+                            .text_color(p.t2);
+                        ui.row()
+                            .style(Style::row().w_fill().gap(8.0))
+                            .children(|ui| {
+                                ui.text_input(&mut self.new_bundle_id)
+                                    .placeholder("如 com.example.app")
+                                    .w_fill();
+                                if ui.button("添加").small().clicked() {
+                                    let val = self.new_bundle_id.trim().to_string();
+                                    if !val.is_empty()
+                                        && !self.settings_draft.ignored_bundle_ids.contains(&val)
+                                    {
+                                        self.settings_draft.ignored_bundle_ids.push(val);
+                                        self.new_bundle_id.clear();
+                                        dirty = true;
+                                    }
+                                }
+                            });
+                        let mut remove_idx: Option<usize> = None;
+                        for (idx, bid) in self.settings_draft.ignored_bundle_ids.iter().enumerate() {
+                            ui.row()
+                                .style(Style::row().w_fill().items_center().justify_between().py(2.0))
+                                .children(|ui| {
+                                    ui.text(bid.as_str()).text_sm().text_color(p.t2);
+                                    if ui
+                                        .button("")
+                                        .icon(IconName::Close)
+                                        .icon_only()
+                                        .ghost()
+                                        .small()
+                                        .clicked()
+                                    {
+                                        remove_idx = Some(idx);
+                                    }
+                                });
+                        }
+                        if let Some(i) = remove_idx {
+                            self.settings_draft.ignored_bundle_ids.remove(i);
+                            dirty = true;
+                        }
+                    });
+
+                // Ignored UTIs
+                ui.column()
+                    .style(Style::column().w_fill().p(14.0).gap(8.0).bg(p.s2).rounded(10.0))
+                    .children(|ui| {
+                        ui.text("忽略剪贴板类型（UTI，默认屏蔽敏感/瞬态标记）")
+                            .font_medium()
+                            .text_color(p.t2);
+                        ui.row()
+                            .style(Style::row().w_fill().gap(8.0))
+                            .children(|ui| {
+                                ui.text_input(&mut self.new_uti)
+                                    .placeholder("如 org.nspasteboard.ConcealedType")
+                                    .w_fill();
+                                if ui.button("添加").small().clicked() {
+                                    let val = self.new_uti.trim().to_string();
+                                    if !val.is_empty()
+                                        && !self.settings_draft.ignored_utis.contains(&val)
+                                    {
+                                        self.settings_draft.ignored_utis.push(val);
+                                        self.new_uti.clear();
+                                        dirty = true;
+                                    }
+                                }
+                            });
+                        let mut remove_uti: Option<usize> = None;
+                        for (idx, uti) in self.settings_draft.ignored_utis.iter().enumerate() {
+                            ui.row()
+                                .style(Style::row().w_fill().items_center().justify_between().py(2.0))
+                                .children(|ui| {
+                                    ui.text(uti.as_str()).text_sm().text_color(p.t2);
+                                    if ui
+                                        .button("")
+                                        .icon(IconName::Close)
+                                        .icon_only()
+                                        .ghost()
+                                        .small()
+                                        .clicked()
+                                    {
+                                        remove_uti = Some(idx);
+                                    }
+                                });
+                        }
+                        if let Some(i) = remove_uti {
+                            self.settings_draft.ignored_utis.remove(i);
+                            dirty = true;
+                        }
+                        ui.text("提示：无标准敏感标记的普通文本无法自动识别为密码，请配合“暂停记录”或“忽略下一次复制”。")
+                            .text_sm()
+                            .text_color(p.t3);
+                    });
+            });
+
+        if dirty {
+            return ManagerAction::UpdateSettings(self.settings_draft.clone());
+        }
+        action
+    }
+}
+
+fn nav_item(
+    ui: &mut Ui<'_>,
+    p: InkPalette,
+    current: &mut ManagerTab,
+    target: ManagerTab,
+    icon: IconName,
+    label: &str,
+) {
+    let active = *current == target;
+    let (_, resp) = ui
+        .row()
+        .style(
+            Style::row()
+                .w_fill()
+                .items_center()
+                .gap(8.0)
+                .px(10.0)
+                .py(7.0)
+                .rounded(7.0)
+                .bg(if active { p.zhu_wash } else { p.s1 }),
+        )
+        .hover(move |s| s.bg(if active { p.zhu_wash } else { p.hover_wash }))
+        .children_with_response(|ui| {
+            ui.icon(icon)
+                .size(15.0)
+                .text_color(if active { p.zhu } else { p.t2 });
+            ui.text(label)
+                .text_color(if active { p.t1 } else { p.t2 })
+                .when(active, |t| t.font_medium());
+        });
+    if resp.clicked() {
+        *current = target;
+    }
+}
+
+fn stat_tile(ui: &mut Ui<'_>, p: InkPalette, label: &str, value: String) {
+    ui.column()
+        .style(
+            Style::column()
+                .w_fill()
+                .p(12.0)
+                .gap(4.0)
+                .rounded(10.0)
+                .bg(p.s2),
+        )
+        .children(|ui| {
+            ui.text(label).text_sm().text_color(p.t3);
+            ui.text(value).font_semibold().text_color(p.t1);
+        });
+}

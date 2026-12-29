@@ -1,0 +1,1325 @@
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+
+use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
+use sha2::{Digest, Sha256};
+
+use crate::contracts::{
+    looks_like_url, summarize_text, AppSettings, CapturePayload, CaptureSnapshot, ClearScope,
+    FilterKind, IngestOutcome, IngestRejectReason, ItemDetail, ItemKind, ItemSummary, QueryPage,
+    QueryRequest, StorageStats,
+};
+use crate::storage::blobs::BlobStore;
+
+const MS_PER_DAY: i64 = 86_400_000;
+const MS_PER_MINUTE: i64 = 60_000;
+const SUMMARY_MAX_CHARS: usize = 120;
+
+const SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    content_hash TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    subtitle TEXT NOT NULL,
+    plain_text TEXT,
+    rtf_blob TEXT,
+    html_blob TEXT,
+    image_blob TEXT,
+    thumb_blob TEXT,
+    file_paths_json TEXT,
+    source_name TEXT,
+    source_bundle_id TEXT,
+    pinned INTEGER NOT NULL DEFAULT 0,
+    byte_size INTEGER NOT NULL,
+    width INTEGER,
+    height INTEGER,
+    file_count INTEGER NOT NULL DEFAULT 0,
+    has_rich_format INTEGER NOT NULL DEFAULT 0,
+    created_at_ms INTEGER NOT NULL,
+    last_used_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_items_sort
+    ON items(pinned DESC, last_used_at_ms DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_items_kind
+    ON items(kind, pinned DESC, last_used_at_ms DESC, id DESC);
+"#;
+
+const FTS_SQL: &str = r#"
+CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(
+    title,
+    subtitle,
+    plain_text,
+    file_paths_json,
+    source_name,
+    content='items',
+    content_rowid='id',
+    tokenize='trigram'
+);
+CREATE TRIGGER IF NOT EXISTS items_ai AFTER INSERT ON items BEGIN
+    INSERT INTO items_fts(rowid, title, subtitle, plain_text, file_paths_json, source_name)
+    VALUES (
+        new.id,
+        new.title,
+        new.subtitle,
+        COALESCE(new.plain_text, ''),
+        COALESCE(new.file_paths_json, ''),
+        COALESCE(new.source_name, '')
+    );
+END;
+CREATE TRIGGER IF NOT EXISTS items_ad AFTER DELETE ON items BEGIN
+    INSERT INTO items_fts(items_fts, rowid, title, subtitle, plain_text, file_paths_json, source_name)
+    VALUES (
+        'delete',
+        old.id,
+        old.title,
+        old.subtitle,
+        COALESCE(old.plain_text, ''),
+        COALESCE(old.file_paths_json, ''),
+        COALESCE(old.source_name, '')
+    );
+END;
+CREATE TRIGGER IF NOT EXISTS items_au
+AFTER UPDATE OF title, subtitle, plain_text, file_paths_json, source_name ON items BEGIN
+    INSERT INTO items_fts(items_fts, rowid, title, subtitle, plain_text, file_paths_json, source_name)
+    VALUES (
+        'delete',
+        old.id,
+        old.title,
+        old.subtitle,
+        COALESCE(old.plain_text, ''),
+        COALESCE(old.file_paths_json, ''),
+        COALESCE(old.source_name, '')
+    );
+    INSERT INTO items_fts(rowid, title, subtitle, plain_text, file_paths_json, source_name)
+    VALUES (
+        new.id,
+        new.title,
+        new.subtitle,
+        COALESCE(new.plain_text, ''),
+        COALESCE(new.file_paths_json, ''),
+        COALESCE(new.source_name, '')
+    );
+END;
+"#;
+
+#[derive(Debug)]
+struct BlobRefs {
+    id: i64,
+    rtf_blob: Option<String>,
+    html_blob: Option<String>,
+    image_blob: Option<String>,
+    thumb_blob: Option<String>,
+}
+
+impl BlobRefs {
+    fn disk_bytes(&self, blobs: &BlobStore) -> u64 {
+        let mut total = 0u64;
+        if let Some(ref name) = self.rtf_blob {
+            total = total.saturating_add(blobs.blob_file_bytes(name));
+        }
+        if let Some(ref name) = self.html_blob {
+            total = total.saturating_add(blobs.blob_file_bytes(name));
+        }
+        if let Some(ref name) = self.image_blob {
+            total = total.saturating_add(blobs.blob_file_bytes(name));
+        }
+        if let Some(ref name) = self.thumb_blob {
+            total = total.saturating_add(blobs.thumb_file_bytes(name));
+        }
+        total
+    }
+
+    fn delete_files(&self, blobs: &BlobStore) {
+        if let Some(ref name) = self.rtf_blob {
+            let _ = blobs.delete_blob(name);
+        }
+        if let Some(ref name) = self.html_blob {
+            let _ = blobs.delete_blob(name);
+        }
+        if let Some(ref name) = self.image_blob {
+            let _ = blobs.delete_blob(name);
+        }
+        if let Some(ref name) = self.thumb_blob {
+            let _ = blobs.delete_thumb(name);
+        }
+    }
+}
+
+struct PreparedItem {
+    kind: ItemKind,
+    content_hash: String,
+    title: String,
+    subtitle: String,
+    plain_text: Option<String>,
+    rtf_bytes: Option<Vec<u8>>,
+    html_bytes: Option<Vec<u8>>,
+    image_bytes: Option<Vec<u8>>,
+    thumb_bytes: Option<Vec<u8>>,
+    file_paths_json: Option<String>,
+    byte_size: u64,
+    disk_delta_bytes: u64,
+    width: Option<u32>,
+    height: Option<u32>,
+    file_count: usize,
+    has_rich_format: bool,
+}
+
+pub struct ClipboardDb {
+    conn: Connection,
+    db_path: PathBuf,
+    fts_enabled: bool,
+    revision: u64,
+}
+
+impl ClipboardDb {
+    pub fn open(db_path: &Path) -> Result<Self, String> {
+        let conn = Connection::open(db_path).map_err(|err| {
+            format!(
+                "打开数据库 {} 失败（已保留原文件）: {err}",
+                db_path.display()
+            )
+        })?;
+
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
+             PRAGMA foreign_keys=ON;
+             PRAGMA busy_timeout=3000;",
+        )
+        .map_err(|err| {
+            format!(
+                "初始化数据库 {} 参数失败（已保留原文件）: {err}",
+                db_path.display()
+            )
+        })?;
+
+        conn.execute_batch(SCHEMA_SQL).map_err(|err| {
+            format!(
+                "初始化数据库 {} 结构失败（已保留原文件）: {err}",
+                db_path.display()
+            )
+        })?;
+
+        #[cfg(unix)]
+        {
+            if let Ok(meta) = fs::metadata(db_path) {
+                if meta.is_file() {
+                    let _ = fs::set_permissions(db_path, fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
+
+        let had_fts: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'items_fts'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|err| format!("检查 FTS5 表失败: {err}"))?;
+
+        let fts_enabled = conn.execute_batch(FTS_SQL).is_ok();
+        if fts_enabled && had_fts == 0 {
+            let existing_rows: i64 = conn
+                .query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))
+                .unwrap_or(0);
+            if existing_rows > 0 {
+                let _ = conn.execute("INSERT INTO items_fts(items_fts) VALUES('rebuild')", []);
+            }
+        }
+
+        Ok(Self {
+            conn,
+            db_path: db_path.to_path_buf(),
+            fts_enabled,
+            revision: 1,
+        })
+    }
+
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    pub fn fts_enabled(&self) -> bool {
+        self.fts_enabled
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn db_bytes(&self) -> u64 {
+        sqlite_total_bytes(&self.db_path)
+    }
+
+    pub fn ingest(
+        &mut self,
+        snapshot: &CaptureSnapshot,
+        settings: &AppSettings,
+        blobs: &BlobStore,
+    ) -> Result<IngestOutcome, String> {
+        let prepared = match prepare_item(&snapshot.payload, settings) {
+            Ok(item) => item,
+            Err(reason) => return Ok(IngestOutcome::Rejected { reason }),
+        };
+
+        // Deduplicate before checking quota so re-copying an existing item refreshes recency
+        // even when storage is full.
+        type ExistingRow = (i64, Option<String>, Option<String>, Option<String>);
+        let existing: Option<ExistingRow> = self
+            .conn
+            .query_row(
+                "SELECT id, thumb_blob, source_name, source_bundle_id
+                 FROM items WHERE content_hash = ?1",
+                params![prepared.content_hash],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()
+            .map_err(|err| format!("去重查询失败: {err}"))?;
+
+        if let Some((id, existing_thumb, existing_source_name, existing_bundle_id)) = existing {
+            let mut new_thumb_ref = existing_thumb.clone();
+            let mut wrote_thumb: Option<String> = None;
+            if existing_thumb.is_none() {
+                if let Some(ref thumb_bytes) = prepared.thumb_bytes {
+                    let rel = format!("{}.thumb.png", prepared.content_hash);
+                    blobs.write_thumb(&rel, thumb_bytes)?;
+                    new_thumb_ref = Some(rel.clone());
+                    wrote_thumb = Some(rel);
+                }
+            }
+
+            let merged_source_name = existing_source_name
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    snapshot
+                        .source
+                        .name
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                });
+            let merged_bundle_id =
+                existing_bundle_id
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        snapshot
+                            .source
+                            .bundle_id
+                            .clone()
+                            .filter(|s| !s.trim().is_empty())
+                    });
+
+            if let Err(err) = self.conn.execute(
+                "UPDATE items
+                 SET last_used_at_ms = ?1,
+                     thumb_blob = ?2,
+                     source_name = ?3,
+                     source_bundle_id = ?4
+                 WHERE id = ?5",
+                params![
+                    snapshot.observed_at_ms,
+                    new_thumb_ref,
+                    merged_source_name,
+                    merged_bundle_id,
+                    id
+                ],
+            ) {
+                if let Some(rel) = wrote_thumb {
+                    let _ = blobs.delete_thumb(&rel);
+                }
+                return Err(format!("更新重复条目时间失败: {err}"));
+            }
+
+            self.revision = self.revision.saturating_add(1);
+            return Ok(IngestOutcome::Deduplicated { id });
+        }
+
+        // Write blobs first; if quota check rejects or DB insert fails, clean up all files written here.
+        let mut written_blobs = Vec::new();
+        let mut written_thumbs = Vec::new();
+        type WrittenBlobRefs = (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let write_res = (|| -> Result<WrittenBlobRefs, String> {
+            let rtf_ref = match prepared.rtf_bytes {
+                Some(ref bytes) => {
+                    let rel = format!("{}.rtf", prepared.content_hash);
+                    blobs.write_blob(&rel, bytes)?;
+                    written_blobs.push(rel.clone());
+                    Some(rel)
+                }
+                None => None,
+            };
+            let html_ref = match prepared.html_bytes {
+                Some(ref bytes) => {
+                    let rel = format!("{}.html", prepared.content_hash);
+                    blobs.write_blob(&rel, bytes)?;
+                    written_blobs.push(rel.clone());
+                    Some(rel)
+                }
+                None => None,
+            };
+            let image_ref = match prepared.image_bytes {
+                Some(ref bytes) => {
+                    let rel = format!("{}.png", prepared.content_hash);
+                    blobs.write_blob(&rel, bytes)?;
+                    written_blobs.push(rel.clone());
+                    Some(rel)
+                }
+                None => None,
+            };
+            let thumb_ref = match prepared.thumb_bytes {
+                Some(ref bytes) => {
+                    let rel = format!("{}.thumb.png", prepared.content_hash);
+                    blobs.write_thumb(&rel, bytes)?;
+                    written_thumbs.push(rel.clone());
+                    Some(rel)
+                }
+                None => None,
+            };
+            Ok((rtf_ref, html_ref, image_ref, thumb_ref))
+        })();
+
+        let (rtf_ref, html_ref, image_ref, thumb_ref) = match write_res {
+            Ok(refs) => refs,
+            Err(err) => {
+                cleanup_written_files(blobs, &written_blobs, &written_thumbs);
+                return Err(err);
+            }
+        };
+
+        // `blobs_bytes + thumbs_bytes` already include the newly written blobs/thumbs above.
+        let current_disk_bytes = blobs
+            .blobs_bytes()
+            .saturating_add(blobs.thumbs_bytes())
+            .saturating_add(self.db_bytes());
+        let max_disk_bytes = settings.max_disk_bytes();
+
+        let tx_result = (|| -> Result<IngestOutcome, String> {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|err| format!("开启写入事务失败: {err}"))?;
+
+            let plan = plan_evictions(
+                &tx,
+                blobs,
+                snapshot.observed_at_ms,
+                settings.max_items,
+                settings.retention_days,
+                max_disk_bytes,
+                current_disk_bytes,
+                true,
+            )?;
+
+            if plan.remaining_disk_bytes > max_disk_bytes {
+                return Ok(IngestOutcome::Rejected {
+                    reason: IngestRejectReason::QuotaBlockedByPinned,
+                });
+            }
+
+            let evicted_count = plan.to_evict.len();
+            for item in &plan.to_evict {
+                tx.execute("DELETE FROM items WHERE id = ?1", params![item.id])
+                    .map_err(|err| format!("淘汰旧条目 {} 失败: {err}", item.id))?;
+            }
+
+            tx.execute(
+                "INSERT INTO items (
+                    kind, content_hash, title, subtitle, plain_text,
+                    rtf_blob, html_blob, image_blob, thumb_blob, file_paths_json,
+                    source_name, source_bundle_id, pinned, byte_size,
+                    width, height, file_count, has_rich_format,
+                    created_at_ms, last_used_at_ms
+                ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5,
+                    ?6, ?7, ?8, ?9, ?10,
+                    ?11, ?12, 0, ?13,
+                    ?14, ?15, ?16, ?17,
+                    ?18, ?19
+                )",
+                params![
+                    prepared.kind.as_str(),
+                    prepared.content_hash,
+                    prepared.title,
+                    prepared.subtitle,
+                    prepared.plain_text,
+                    rtf_ref,
+                    html_ref,
+                    image_ref,
+                    thumb_ref,
+                    prepared.file_paths_json,
+                    snapshot.source.name,
+                    snapshot.source.bundle_id,
+                    i64_from_u64(prepared.byte_size),
+                    prepared.width.map(i64::from),
+                    prepared.height.map(i64::from),
+                    prepared.file_count as i64,
+                    if prepared.has_rich_format { 1i64 } else { 0i64 },
+                    snapshot.observed_at_ms,
+                    snapshot.observed_at_ms,
+                ],
+            )
+            .map_err(|err| format!("插入新条目失败: {err}"))?;
+
+            let inserted_id = tx.last_insert_rowid();
+            tx.commit()
+                .map_err(|err| format!("提交写入事务失败: {err}"))?;
+
+            for item in &plan.to_evict {
+                item.delete_files(blobs);
+            }
+
+            // Keep disk_delta_bytes referenced only if needed for debugging; silence unused warning via exact accounting.
+            let _ = prepared.disk_delta_bytes;
+
+            Ok(IngestOutcome::Inserted {
+                id: inserted_id,
+                evicted: evicted_count,
+            })
+        })();
+
+        match tx_result {
+            Ok(IngestOutcome::Rejected { reason }) => {
+                cleanup_written_files(blobs, &written_blobs, &written_thumbs);
+                Ok(IngestOutcome::Rejected { reason })
+            }
+            Ok(outcome) => {
+                self.revision = self.revision.saturating_add(1);
+                Ok(outcome)
+            }
+            Err(err) => {
+                cleanup_written_files(blobs, &written_blobs, &written_thumbs);
+                Err(err)
+            }
+        }
+    }
+
+    pub fn estimate_eviction_count(
+        &self,
+        max_items: usize,
+        retention_days: u32,
+        max_disk_mb: u64,
+        blobs: &BlobStore,
+        now_ms: i64,
+    ) -> Result<usize, String> {
+        let max_disk_bytes = max_disk_mb.max(32).saturating_mul(1024 * 1024);
+        let current_disk_bytes = blobs
+            .blobs_bytes()
+            .saturating_add(blobs.thumbs_bytes())
+            .saturating_add(self.db_bytes());
+        let plan = plan_evictions(
+            &self.conn,
+            blobs,
+            now_ms,
+            max_items.max(1),
+            retention_days,
+            max_disk_bytes,
+            current_disk_bytes,
+            false,
+        )?;
+        Ok(plan.to_evict.len())
+    }
+
+    pub fn query(&self, req: &QueryRequest) -> Result<QueryPage, String> {
+        let mut clauses: Vec<String> = Vec::new();
+        let mut sql_params: Vec<String> = Vec::new();
+
+        match req.filter {
+            FilterKind::All => {}
+            FilterKind::Text => clauses.push("kind IN ('text', 'link')".to_string()),
+            FilterKind::Image => clauses.push("kind = 'image'".to_string()),
+            FilterKind::File => clauses.push("kind = 'file'".to_string()),
+            FilterKind::Pinned => clauses.push("pinned = 1".to_string()),
+        }
+
+        let trimmed = req.text.trim();
+        if !trimmed.is_empty() {
+            let lower = trimmed.to_lowercase();
+            let char_count = lower.chars().count();
+            if self.fts_enabled && char_count >= 3 && !lower.contains('\0') {
+                let fts_query = format!("\"{}\"", lower.replace('"', "\"\""));
+                clauses.push(format!(
+                    "id IN (SELECT rowid FROM items_fts WHERE items_fts MATCH ?{})",
+                    sql_params.len() + 1
+                ));
+                sql_params.push(fts_query);
+            } else {
+                let idx = sql_params.len() + 1;
+                clauses.push(format!(
+                    "(COALESCE(plain_text, '') LIKE ?{idx} ESCAPE '\\'
+                      OR title LIKE ?{idx} ESCAPE '\\'
+                      OR subtitle LIKE ?{idx} ESCAPE '\\'
+                      OR COALESCE(file_paths_json, '') LIKE ?{idx} ESCAPE '\\'
+                      OR COALESCE(source_name, '') LIKE ?{idx} ESCAPE '\\')"
+                ));
+                sql_params.push(format!("%{}%", escape_like(&lower)));
+            }
+        }
+
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
+        };
+
+        let count_sql = format!("SELECT COUNT(*) FROM items {where_sql}");
+        let total_count: i64 = self
+            .conn
+            .query_row(
+                &count_sql,
+                rusqlite::params_from_iter(sql_params.iter()),
+                |row| row.get(0),
+            )
+            .map_err(|err| format!("统计查询结果失败: {err}"))?;
+
+        let limit_idx = sql_params.len() + 1;
+        let offset_idx = sql_params.len() + 2;
+        let select_sql = format!(
+            "SELECT id, kind, title, subtitle, source_name, source_bundle_id,
+                    pinned, byte_size, width, height, content_hash, thumb_blob,
+                    created_at_ms, last_used_at_ms, has_rich_format, file_count
+             FROM items
+             {where_sql}
+             ORDER BY pinned DESC, last_used_at_ms DESC, id DESC
+             LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
+        );
+
+        let mut stmt = self
+            .conn
+            .prepare(&select_sql)
+            .map_err(|err| format!("编译列表查询失败: {err}"))?;
+
+        let mut all_params: Vec<rusqlite::types::Value> = sql_params
+            .into_iter()
+            .map(rusqlite::types::Value::Text)
+            .collect();
+        all_params.push(rusqlite::types::Value::Integer(req.limit.min(1000) as i64));
+        all_params.push(rusqlite::types::Value::Integer(req.offset as i64));
+
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(all_params.iter()), map_summary)
+            .map_err(|err| format!("执行列表查询失败: {err}"))?;
+
+        let mut items = Vec::new();
+        for row_res in rows {
+            items.push(row_res.map_err(|err| format!("读取列表行失败: {err}"))?);
+        }
+
+        Ok(QueryPage {
+            request_id: req.request_id,
+            revision: self.revision,
+            total_count: total_count.max(0) as usize,
+            items,
+        })
+    }
+
+    pub fn get_detail(&self, id: i64, blobs: &BlobStore) -> Result<Option<ItemDetail>, String> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT id, kind, title, subtitle, source_name, source_bundle_id,
+                        pinned, byte_size, width, height, content_hash, thumb_blob,
+                        created_at_ms, last_used_at_ms, has_rich_format, file_count,
+                        plain_text, rtf_blob, html_blob, image_blob, file_paths_json
+                 FROM items WHERE id = ?1",
+                params![id],
+                |r| {
+                    let summary = map_summary(r)?;
+                    let plain_text: Option<String> = r.get(16)?;
+                    let rtf_blob: Option<String> = r.get(17)?;
+                    let html_blob: Option<String> = r.get(18)?;
+                    let image_blob: Option<String> = r.get(19)?;
+                    let file_paths_json: Option<String> = r.get(20)?;
+                    Ok((
+                        summary,
+                        plain_text,
+                        rtf_blob,
+                        html_blob,
+                        image_blob,
+                        file_paths_json,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|err| format!("读取条目 {id} 详情失败: {err}"))?;
+
+        let Some((summary, plain_text, rtf_blob, html_blob, image_blob, file_paths_json)) = row
+        else {
+            return Ok(None);
+        };
+
+        let rtf_bytes = match rtf_blob {
+            Some(ref rel) => Some(blobs.read_blob(rel)?),
+            None => None,
+        };
+        let html_bytes = match html_blob {
+            Some(ref rel) => Some(blobs.read_blob(rel)?),
+            None => None,
+        };
+        let image_blob_path = match image_blob {
+            Some(ref rel) => Some(blobs.blob_path(rel)?),
+            None => None,
+        };
+
+        let file_paths: Vec<String> = match file_paths_json {
+            Some(ref raw) => serde_json::from_str(raw)
+                .map_err(|err| format!("解析文件路径列表失败 (id={id}): {err}"))?,
+            None => Vec::new(),
+        };
+        let missing_files: Vec<String> = file_paths
+            .iter()
+            .filter(|p| !Path::new(p).exists())
+            .cloned()
+            .collect();
+
+        Ok(Some(ItemDetail {
+            summary,
+            text: plain_text,
+            rtf_bytes,
+            html_bytes,
+            image_blob_path,
+            file_paths,
+            missing_files,
+        }))
+    }
+
+    pub fn touch_item(&mut self, id: i64, now_ms: i64) -> Result<bool, String> {
+        let updated = self
+            .conn
+            .execute(
+                "UPDATE items SET last_used_at_ms = ?1 WHERE id = ?2",
+                params![now_ms, id],
+            )
+            .map_err(|err| format!("更新最近使用时间失败 (id={id}): {err}"))?;
+        if updated > 0 {
+            self.revision = self.revision.saturating_add(1);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub fn toggle_pin(&mut self, id: i64) -> Result<bool, String> {
+        let updated = self
+            .conn
+            .execute(
+                "UPDATE items SET pinned = CASE WHEN pinned = 0 THEN 1 ELSE 0 END WHERE id = ?1",
+                params![id],
+            )
+            .map_err(|err| format!("切换置顶状态失败 (id={id}): {err}"))?;
+        if updated == 0 {
+            return Err(format!("条目不存在 (id={id})"));
+        }
+        let pinned: i64 = self
+            .conn
+            .query_row(
+                "SELECT pinned FROM items WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .map_err(|err| format!("读取置顶状态失败 (id={id}): {err}"))?;
+        self.revision = self.revision.saturating_add(1);
+        Ok(pinned != 0)
+    }
+
+    pub fn delete_item(&mut self, id: i64, blobs: &BlobStore) -> Result<bool, String> {
+        let refs = self
+            .conn
+            .query_row(
+                "SELECT id, rtf_blob, html_blob, image_blob, thumb_blob
+                 FROM items WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok(BlobRefs {
+                        id: row.get(0)?,
+                        rtf_blob: row.get(1)?,
+                        html_blob: row.get(2)?,
+                        image_blob: row.get(3)?,
+                        thumb_blob: row.get(4)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|err| format!("查询待删条目 {id} 失败: {err}"))?;
+
+        let Some(refs) = refs else {
+            return Ok(false);
+        };
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| format!("开启删除事务失败: {err}"))?;
+        tx.execute("DELETE FROM items WHERE id = ?1", params![id])
+            .map_err(|err| format!("删除条目 {id} 失败: {err}"))?;
+        tx.commit()
+            .map_err(|err| format!("提交删除事务失败: {err}"))?;
+
+        refs.delete_files(blobs);
+        self.revision = self.revision.saturating_add(1);
+        Ok(true)
+    }
+
+    pub fn clear(
+        &mut self,
+        scope: ClearScope,
+        now_ms: i64,
+        blobs: &BlobStore,
+    ) -> Result<usize, String> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| format!("开启清理事务失败: {err}"))?;
+
+        let (select_sql, delete_sql, cutoff) = match scope {
+            ClearScope::Last5Minutes => (
+                "SELECT id, rtf_blob, html_blob, image_blob, thumb_blob
+                 FROM items WHERE pinned = 0 AND last_used_at_ms >= ?1",
+                "DELETE FROM items WHERE pinned = 0 AND last_used_at_ms >= ?1",
+                Some(now_ms.saturating_sub(5 * MS_PER_MINUTE)),
+            ),
+            ClearScope::Last15Minutes => (
+                "SELECT id, rtf_blob, html_blob, image_blob, thumb_blob
+                 FROM items WHERE pinned = 0 AND last_used_at_ms >= ?1",
+                "DELETE FROM items WHERE pinned = 0 AND last_used_at_ms >= ?1",
+                Some(now_ms.saturating_sub(15 * MS_PER_MINUTE)),
+            ),
+            ClearScope::AllUnpinned => (
+                "SELECT id, rtf_blob, html_blob, image_blob, thumb_blob
+                 FROM items WHERE pinned = 0",
+                "DELETE FROM items WHERE pinned = 0",
+                None,
+            ),
+        };
+
+        let refs = {
+            let mut stmt = tx
+                .prepare(select_sql)
+                .map_err(|err| format!("准备清理查询失败: {err}"))?;
+            let mapper = |row: &Row<'_>| {
+                Ok(BlobRefs {
+                    id: row.get(0)?,
+                    rtf_blob: row.get(1)?,
+                    html_blob: row.get(2)?,
+                    image_blob: row.get(3)?,
+                    thumb_blob: row.get(4)?,
+                })
+            };
+            let collected = match cutoff {
+                Some(ts) => stmt
+                    .query_map(params![ts], mapper)
+                    .map_err(|err| format!("查询待清理条目失败: {err}"))?
+                    .collect::<Result<Vec<_>, _>>(),
+                None => stmt
+                    .query_map([], mapper)
+                    .map_err(|err| format!("查询待清理条目失败: {err}"))?
+                    .collect::<Result<Vec<_>, _>>(),
+            };
+            collected.map_err(|err| format!("读取待清理条目失败: {err}"))?
+        };
+
+        let deleted = match cutoff {
+            Some(ts) => tx.execute(delete_sql, params![ts]),
+            None => tx.execute(delete_sql, []),
+        }
+        .map_err(|err| format!("执行清理删除失败: {err}"))?;
+
+        tx.commit()
+            .map_err(|err| format!("提交清理事务失败: {err}"))?;
+
+        for item in &refs {
+            item.delete_files(blobs);
+        }
+
+        if deleted > 0 {
+            self.revision = self.revision.saturating_add(1);
+        }
+        Ok(deleted)
+    }
+
+    pub fn stats(&self, blobs: &BlobStore) -> Result<StorageStats, String> {
+        let (total, pinned, images, texts, files): (i64, i64, i64, i64, i64) = self
+            .conn
+            .query_row(
+                "SELECT
+                    COUNT(*),
+                    COALESCE(SUM(CASE WHEN pinned = 1 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN kind = 'image' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN kind IN ('text', 'link') THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN kind = 'file' THEN 1 ELSE 0 END), 0)
+                 FROM items",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .map_err(|err| format!("统计数据库条目失败: {err}"))?;
+
+        Ok(StorageStats {
+            total_items: total.max(0) as usize,
+            pinned_items: pinned.max(0) as usize,
+            image_items: images.max(0) as usize,
+            text_items: texts.max(0) as usize,
+            file_items: files.max(0) as usize,
+            blobs_bytes: blobs.blobs_bytes(),
+            thumbs_bytes: blobs.thumbs_bytes(),
+            db_bytes: self.db_bytes(),
+        })
+    }
+
+    pub fn gc_orphans(&self, blobs: &BlobStore) -> Result<usize, String> {
+        let mut keep_blobs = HashSet::new();
+        let mut keep_thumbs = HashSet::new();
+
+        let mut stmt = self
+            .conn
+            .prepare("SELECT rtf_blob, html_blob, image_blob, thumb_blob FROM items")
+            .map_err(|err| format!("准备孤立文件扫描查询失败: {err}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            })
+            .map_err(|err| format!("执行孤立文件扫描失败: {err}"))?;
+
+        for row_res in rows {
+            let (rtf, html, image, thumb) =
+                row_res.map_err(|err| format!("读取 Blob 引用失败: {err}"))?;
+            if let Some(name) = rtf {
+                keep_blobs.insert(name);
+            }
+            if let Some(name) = html {
+                keep_blobs.insert(name);
+            }
+            if let Some(name) = image {
+                keep_blobs.insert(name);
+            }
+            if let Some(name) = thumb {
+                keep_thumbs.insert(name);
+            }
+        }
+
+        blobs.gc_orphans(&keep_blobs, &keep_thumbs)
+    }
+
+    pub fn purge_thumbs_and_clear_refs(&mut self, blobs: &BlobStore) -> Result<u64, String> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| format!("开启清空缩略图事务失败: {err}"))?;
+        let updated = tx
+            .execute(
+                "UPDATE items SET thumb_blob = NULL WHERE thumb_blob IS NOT NULL",
+                [],
+            )
+            .map_err(|err| format!("清除缩略图引用失败: {err}"))?;
+        tx.commit()
+            .map_err(|err| format!("提交清空缩略图事务失败: {err}"))?;
+
+        let freed = blobs.purge_thumbs()?;
+        if updated > 0 {
+            self.revision = self.revision.saturating_add(1);
+        }
+        Ok(freed)
+    }
+
+    pub fn update_thumb(
+        &mut self,
+        id: i64,
+        thumb_png: &[u8],
+        blobs: &BlobStore,
+    ) -> Result<String, String> {
+        let content_hash: String = self
+            .conn
+            .query_row(
+                "SELECT content_hash FROM items WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| format!("查询条目 {id} 哈希失败: {err}"))?
+            .ok_or_else(|| format!("条目不存在 (id={id})"))?;
+
+        let rel = format!("{content_hash}.thumb.png");
+        blobs.write_thumb(&rel, thumb_png)?;
+        self.conn
+            .execute(
+                "UPDATE items SET thumb_blob = ?1 WHERE id = ?2",
+                params![rel, id],
+            )
+            .map_err(|err| format!("更新缩略图引用失败 (id={id}): {err}"))?;
+        self.revision = self.revision.saturating_add(1);
+        Ok(rel)
+    }
+}
+
+struct EvictionPlan {
+    to_evict: Vec<BlobRefs>,
+    remaining_disk_bytes: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_evictions(
+    conn: &Connection,
+    blobs: &BlobStore,
+    now_ms: i64,
+    max_items: usize,
+    retention_days: u32,
+    max_disk_bytes: u64,
+    current_disk_bytes: u64,
+    adding_one_item: bool,
+) -> Result<EvictionPlan, String> {
+    let total_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))
+        .map_err(|err| format!("统计条目总数失败: {err}"))?;
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, rtf_blob, html_blob, image_blob, thumb_blob, last_used_at_ms
+             FROM items
+             WHERE pinned = 0
+             ORDER BY last_used_at_ms ASC, id ASC",
+        )
+        .map_err(|err| format!("准备淘汰扫描查询失败: {err}"))?;
+
+    let unpinned_rows = stmt
+        .query_map([], |row| {
+            Ok((
+                BlobRefs {
+                    id: row.get(0)?,
+                    rtf_blob: row.get(1)?,
+                    html_blob: row.get(2)?,
+                    image_blob: row.get(3)?,
+                    thumb_blob: row.get(4)?,
+                },
+                row.get::<_, i64>(5)?,
+            ))
+        })
+        .map_err(|err| format!("执行淘汰扫描失败: {err}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| format!("读取淘汰候选失败: {err}"))?;
+
+    let expiry_cutoff = now_ms.saturating_sub(i64::from(retention_days).saturating_mul(MS_PER_DAY));
+    let mut selected_ids = HashSet::new();
+    let mut to_evict = Vec::new();
+    let mut remaining_disk_bytes = current_disk_bytes;
+    let mut projected_count =
+        (total_count.max(0) as usize).saturating_add(usize::from(adding_one_item));
+
+    // 1. Expired unpinned items.
+    for (refs, last_used_at_ms) in &unpinned_rows {
+        if *last_used_at_ms < expiry_cutoff {
+            selected_ids.insert(refs.id);
+            remaining_disk_bytes = remaining_disk_bytes.saturating_sub(refs.disk_bytes(blobs));
+            projected_count = projected_count.saturating_sub(1);
+        }
+    }
+
+    // 2. Oldest unpinned items exceeding max_items.
+    if projected_count > max_items {
+        for (refs, _) in &unpinned_rows {
+            if projected_count <= max_items {
+                break;
+            }
+            if selected_ids.insert(refs.id) {
+                remaining_disk_bytes = remaining_disk_bytes.saturating_sub(refs.disk_bytes(blobs));
+                projected_count = projected_count.saturating_sub(1);
+            }
+        }
+    }
+
+    // 3. Oldest unpinned items exceeding max_disk_bytes.
+    if remaining_disk_bytes > max_disk_bytes {
+        for (refs, _) in &unpinned_rows {
+            if remaining_disk_bytes <= max_disk_bytes {
+                break;
+            }
+            if selected_ids.insert(refs.id) {
+                remaining_disk_bytes = remaining_disk_bytes.saturating_sub(refs.disk_bytes(blobs));
+                projected_count = projected_count.saturating_sub(1);
+            }
+        }
+    }
+
+    for (refs, _) in unpinned_rows {
+        if selected_ids.contains(&refs.id) {
+            to_evict.push(refs);
+        }
+    }
+
+    Ok(EvictionPlan {
+        to_evict,
+        remaining_disk_bytes,
+    })
+}
+
+fn prepare_item(
+    payload: &CapturePayload,
+    settings: &AppSettings,
+) -> Result<PreparedItem, IngestRejectReason> {
+    match payload {
+        CapturePayload::Text { plain, rtf, html } => {
+            if !settings.save_text {
+                return Err(IngestRejectReason::DisabledBySettings);
+            }
+            let rtf_len = rtf.as_ref().map_or(0, Vec::len);
+            let html_len = html.as_ref().map_or(0, Vec::len);
+            let byte_size = (plain.len() as u64)
+                .saturating_add(rtf_len as u64)
+                .saturating_add(html_len as u64);
+            if byte_size > settings.max_item_bytes() {
+                return Err(IngestRejectReason::TooLarge);
+            }
+
+            let rtf_hash = rtf.as_deref().map(sha256_hex).unwrap_or_default();
+            let html_hash = html.as_deref().map(sha256_hex).unwrap_or_default();
+            let mut hasher = Sha256::new();
+            hasher.update(b"text\0");
+            hasher.update(plain.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(rtf_hash.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(html_hash.as_bytes());
+            let content_hash = hex_lower(&hasher.finalize());
+
+            let kind = if looks_like_url(plain) {
+                ItemKind::Link
+            } else {
+                ItemKind::Text
+            };
+            let (title, subtitle) = summarize_text(plain, SUMMARY_MAX_CHARS);
+            let has_rich_format = rtf.is_some() || html.is_some();
+
+            Ok(PreparedItem {
+                kind,
+                content_hash,
+                title,
+                subtitle,
+                plain_text: Some(plain.clone()),
+                rtf_bytes: rtf.clone(),
+                html_bytes: html.clone(),
+                image_bytes: None,
+                thumb_bytes: None,
+                file_paths_json: None,
+                byte_size,
+                disk_delta_bytes: (rtf_len as u64).saturating_add(html_len as u64),
+                width: None,
+                height: None,
+                file_count: 0,
+                has_rich_format,
+            })
+        }
+        CapturePayload::Image {
+            png,
+            width,
+            height,
+            thumb_png,
+        } => {
+            if !settings.save_images {
+                return Err(IngestRejectReason::DisabledBySettings);
+            }
+            if *width == 0 || *height == 0 || png.is_empty() {
+                return Err(IngestRejectReason::InvalidImage);
+            }
+            let byte_size = png.len() as u64;
+            if byte_size > settings.max_item_bytes() {
+                return Err(IngestRejectReason::TooLarge);
+            }
+
+            let mut hasher = Sha256::new();
+            hasher.update(b"image\0");
+            hasher.update(png);
+            let content_hash = hex_lower(&hasher.finalize());
+
+            let title = format!("图片 {width}×{height}");
+            let subtitle = format_human_bytes(byte_size);
+            let thumb_len = thumb_png.as_ref().map_or(0, Vec::len) as u64;
+
+            Ok(PreparedItem {
+                kind: ItemKind::Image,
+                content_hash,
+                title,
+                subtitle,
+                plain_text: None,
+                rtf_bytes: None,
+                html_bytes: None,
+                image_bytes: Some(png.clone()),
+                thumb_bytes: thumb_png.clone(),
+                file_paths_json: None,
+                byte_size,
+                disk_delta_bytes: byte_size.saturating_add(thumb_len),
+                width: Some(*width),
+                height: Some(*height),
+                file_count: 0,
+                has_rich_format: false,
+            })
+        }
+        CapturePayload::Files { paths } => {
+            if !settings.save_files {
+                return Err(IngestRejectReason::DisabledBySettings);
+            }
+            let joined = paths.join("\0");
+            let json = serde_json::to_string(paths).map_err(|_| IngestRejectReason::TooLarge)?;
+            let byte_size = json.len() as u64;
+            if byte_size > settings.max_item_bytes() {
+                return Err(IngestRejectReason::TooLarge);
+            }
+
+            let mut hasher = Sha256::new();
+            hasher.update(b"files\0");
+            hasher.update(joined.as_bytes());
+            let content_hash = hex_lower(&hasher.finalize());
+
+            let first_name = paths
+                .first()
+                .and_then(|p| Path::new(p).file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "(文件)".to_string());
+            let file_count = paths.len();
+            let title = if file_count <= 1 {
+                first_name
+            } else {
+                format!("{first_name} 等 {file_count} 个文件")
+            };
+            let subtitle = paths.first().cloned().unwrap_or_default();
+
+            Ok(PreparedItem {
+                kind: ItemKind::File,
+                content_hash,
+                title,
+                subtitle,
+                plain_text: None,
+                rtf_bytes: None,
+                html_bytes: None,
+                image_bytes: None,
+                thumb_bytes: None,
+                file_paths_json: Some(json),
+                byte_size,
+                disk_delta_bytes: byte_size,
+                width: None,
+                height: None,
+                file_count,
+                has_rich_format: false,
+            })
+        }
+    }
+}
+
+fn map_summary(row: &Row<'_>) -> rusqlite::Result<ItemSummary> {
+    let kind_raw: String = row.get(1)?;
+    let pinned_raw: i64 = row.get(6)?;
+    let byte_size_raw: i64 = row.get(7)?;
+    let width_raw: Option<i64> = row.get(8)?;
+    let height_raw: Option<i64> = row.get(9)?;
+    let has_rich_raw: i64 = row.get(14)?;
+    let file_count_raw: i64 = row.get(15)?;
+
+    Ok(ItemSummary {
+        id: row.get(0)?,
+        kind: ItemKind::parse(&kind_raw),
+        title: row.get(2)?,
+        subtitle: row.get(3)?,
+        source_name: row.get(4)?,
+        source_bundle_id: row.get(5)?,
+        pinned: pinned_raw != 0,
+        byte_size: byte_size_raw.max(0) as u64,
+        width: width_raw.and_then(|v| u32::try_from(v).ok()),
+        height: height_raw.and_then(|v| u32::try_from(v).ok()),
+        content_hash: row.get(10)?,
+        thumb_path: row.get(11)?,
+        created_at_ms: row.get(12)?,
+        last_used_at_ms: row.get(13)?,
+        has_rich_format: has_rich_raw != 0,
+        file_count: file_count_raw.max(0) as usize,
+    })
+}
+
+fn escape_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex_lower(&hasher.finalize())
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        if let Some(&hi) = HEX.get(usize::from(b >> 4)) {
+            out.push(hi as char);
+        }
+        if let Some(&lo) = HEX.get(usize::from(b & 0x0f)) {
+            out.push(lo as char);
+        }
+    }
+    out
+}
+
+fn sqlite_total_bytes(db_path: &Path) -> u64 {
+    let mut total = file_len(db_path);
+    let base = db_path.as_os_str().to_string_lossy();
+    total = total.saturating_add(file_len(Path::new(&format!("{base}-wal"))));
+    total = total.saturating_add(file_len(Path::new(&format!("{base}-shm"))));
+    total
+}
+
+fn file_len(path: &Path) -> u64 {
+    fs::symlink_metadata(path)
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+        .unwrap_or(0)
+}
+
+fn cleanup_written_files(blobs: &BlobStore, written_blobs: &[String], written_thumbs: &[String]) {
+    for rel in written_blobs {
+        let _ = blobs.delete_blob(rel);
+    }
+    for rel in written_thumbs {
+        let _ = blobs.delete_thumb(rel);
+    }
+}
+
+fn i64_from_u64(v: u64) -> i64 {
+    v.min(i64::MAX as u64) as i64
+}
+
+fn format_human_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
