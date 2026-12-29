@@ -21,8 +21,8 @@ use windows_sys::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    ClientToScreen, CreateBitmap, DeleteObject, GetMonitorInfoW, MonitorFromPoint,
-    BITMAPINFOHEADER, BI_BITFIELDS, BI_RGB, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    CreateBitmap, DeleteObject, GetMonitorInfoW, MonitorFromPoint, BITMAPINFOHEADER, BI_BITFIELDS,
+    BI_RGB, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
@@ -57,18 +57,17 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetForegroundWindow,
-    GetGUIThreadInfo, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, PostMessageW,
-    PostQuitMessage, RegisterClassW, SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu,
-    TranslateMessage, GUITHREADINFO, GWL_EXSTYLE, HICON, ICONINFO, MF_SEPARATOR, MF_STRING, MSG,
-    SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP,
-    WM_CLOSE, WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW,
-    WS_OVERLAPPEDWINDOW,
+    DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, PostMessageW, PostQuitMessage,
+    RegisterClassW, SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu, TranslateMessage,
+    GWL_EXSTYLE, HICON, ICONINFO, MF_SEPARATOR, MF_STRING, MSG, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_DESTROY, WM_LBUTTONUP,
+    WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::contracts::{
     now_ms, AppSettings, CapturePayload, CaptureSnapshot, IngestRejectReason, ItemDetail, ItemKind,
-    SourceApp, MAX_IMAGE_DIMENSION, THUMB_MAX_PX,
+    SourceApp, ThemeMode, MAX_IMAGE_DIMENSION, THUMB_MAX_PX,
 };
 use crate::media::{decode_png_to_rgba_bounded, encode_rgba_png, make_thumb_png_from_rgba};
 use crate::platform::{PollOutcome, TrayEvent};
@@ -81,6 +80,7 @@ const CF_DIBV5: u32 = 17;
 
 const DWMSBT_MAINWINDOW: i32 = 2; // Mica
 const DWMSBT_TRANSIENTWINDOW: i32 = 3; // Acrylic
+const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 
 const SELF_WRITE_FORMAT: &str = "Cliply.SelfWrite";
 const PNG_FORMAT: &str = "PNG";
@@ -257,70 +257,68 @@ pub fn post_ctrl_v() -> bool {
     sent == inputs.len() as u32
 }
 
-pub fn picker_origin(width: f64, height: f64) -> (f32, f32) {
-    let anchor = caret_screen_point()
-        .or_else(cursor_screen_point)
-        .unwrap_or((300, 220));
+pub fn picker_origin(width: f64, height: f64, saved: Option<(f32, f32)>) -> (f32, f32) {
+    let margin = 12.0;
+    if let Some((sx, sy)) = saved {
+        let pt = POINT {
+            x: (sx as f64 + width * 0.5) as i32,
+            y: (sy as f64 + height * 0.5) as i32,
+        };
+        let monitor = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+        if !monitor.is_null() {
+            let mut info: MONITORINFO = unsafe { zeroed() };
+            info.cbSize = size_of::<MONITORINFO>() as u32;
+            if unsafe { GetMonitorInfoW(monitor, &mut info) } != 0 {
+                let work: RECT = info.rcWork;
+                let x = (sx as f64)
+                    .min(work.right as f64 - width - margin)
+                    .max(work.left as f64 + margin);
+                let y = (sy as f64)
+                    .min(work.bottom as f64 - height - margin)
+                    .max(work.top as f64 + margin);
+                return (x as f32, y as f32);
+            }
+        }
+        return (sx, sy);
+    }
+
+    let anchor = cursor_screen_point().unwrap_or((300, 220));
     let pt = POINT {
         x: anchor.0,
         y: anchor.1,
     };
     let monitor = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
     if monitor.is_null() {
-        return (anchor.0 as f32, anchor.1 as f32);
+        return (320.0, 140.0);
     }
     let mut info: MONITORINFO = unsafe { zeroed() };
     info.cbSize = size_of::<MONITORINFO>() as u32;
     if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
-        return (anchor.0 as f32, anchor.1 as f32);
+        return (320.0, 140.0);
     }
     let work: RECT = info.rcWork;
-    let margin = 12.0;
-    let mut x = anchor.0 as f64 + 8.0;
-    let mut y = anchor.1 as f64 + 10.0;
-    if x + width > work.right as f64 - margin {
-        x = work.right as f64 - width - margin;
-    }
-    if x < work.left as f64 + margin {
-        x = work.left as f64 + margin;
-    }
-    if y + height > work.bottom as f64 - margin {
-        y = anchor.1 as f64 - height - 10.0;
-    }
-    if y + height > work.bottom as f64 - margin {
-        y = work.bottom as f64 - height - margin;
-    }
-    if y < work.top as f64 + margin {
-        y = work.top as f64 + margin;
-    }
+    let work_w = (work.right - work.left) as f64;
+    let work_h = (work.bottom - work.top) as f64;
+    let x = (work.left as f64 + (work_w - width) * 0.5)
+        .min(work.right as f64 - width - margin)
+        .max(work.left as f64 + margin);
+    let y = (work.top as f64 + ((work_h - height) * 0.20).max(24.0))
+        .min(work.bottom as f64 - height - margin)
+        .max(work.top as f64 + margin);
     (x as f32, y as f32)
 }
 
-fn caret_screen_point() -> Option<(i32, i32)> {
-    let fg = unsafe { GetForegroundWindow() };
-    if fg.is_null() {
+pub fn window_origin(handle: RawWindowHandle) -> Option<(f32, f32)> {
+    let RawWindowHandle::Win32(win32) = handle else {
         return None;
-    }
-    let tid = unsafe { GetWindowThreadProcessId(fg, null_mut()) };
-    if tid == 0 {
-        return None;
-    }
-    let mut gui: GUITHREADINFO = unsafe { zeroed() };
-    gui.cbSize = size_of::<GUITHREADINFO>() as u32;
-    if unsafe { GetGUIThreadInfo(tid, &mut gui) } == 0 || gui.hwndCaret.is_null() {
-        return None;
-    }
-    let mut pt = POINT {
-        x: gui.rcCaret.left,
-        y: gui.rcCaret.bottom,
     };
-    if unsafe { ClientToScreen(gui.hwndCaret, &mut pt) } == 0 {
-        return None;
+    let hwnd = win32.hwnd.get() as HWND;
+    let mut rect: RECT = unsafe { zeroed() };
+    if unsafe { GetWindowRect(hwnd, &mut rect) } != 0 {
+        Some((rect.left as f32, rect.top as f32))
+    } else {
+        None
     }
-    if pt.x == 0 && pt.y == 0 {
-        return None;
-    }
-    Some((pt.x, pt.y))
 }
 
 fn cursor_screen_point() -> Option<(i32, i32)> {
@@ -332,7 +330,33 @@ fn cursor_screen_point() -> Option<(i32, i32)> {
     }
 }
 
-pub fn configure_picker_window(handle: RawWindowHandle, glass: bool) {
+unsafe fn apply_win_theme_mode(hwnd: HWND, theme_mode: ThemeMode) {
+    let dark: Option<i32> = match theme_mode {
+        ThemeMode::System => None,
+        ThemeMode::Light => Some(0),
+        ThemeMode::Dark => Some(1),
+    };
+    if let Some(val) = dark {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&val as *const i32).cast(),
+            size_of::<i32>() as u32,
+        );
+    }
+}
+
+pub fn set_window_appearance(handle: RawWindowHandle, theme_mode: ThemeMode) {
+    let RawWindowHandle::Win32(win32) = handle else {
+        return;
+    };
+    let hwnd = win32.hwnd.get() as HWND;
+    unsafe {
+        apply_win_theme_mode(hwnd, theme_mode);
+    }
+}
+
+pub fn configure_picker_window(handle: RawWindowHandle, glass: bool, theme_mode: ThemeMode) {
     let RawWindowHandle::Win32(win32) = handle else {
         return;
     };
@@ -341,6 +365,7 @@ pub fn configure_picker_window(handle: RawWindowHandle, glass: bool) {
         // Keep picker out of taskbar & Alt+Tab switcher.
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_TOOLWINDOW as isize);
+        apply_win_theme_mode(hwnd, theme_mode);
 
         // Rounded corners on Windows 11.
         let corner: i32 = DWMWCP_ROUND;
@@ -363,13 +388,14 @@ pub fn configure_picker_window(handle: RawWindowHandle, glass: bool) {
     }
 }
 
-pub fn configure_manager_window(handle: RawWindowHandle, glass: bool) {
+pub fn configure_manager_window(handle: RawWindowHandle, glass: bool, theme_mode: ThemeMode) {
     let RawWindowHandle::Win32(win32) = handle else {
         return;
     };
     let hwnd = win32.hwnd.get() as HWND;
-    if glass {
-        unsafe {
+    unsafe {
+        apply_win_theme_mode(hwnd, theme_mode);
+        if glass {
             let backdrop: i32 = DWMSBT_MAINWINDOW;
             let _ = DwmSetWindowAttribute(
                 hwnd,

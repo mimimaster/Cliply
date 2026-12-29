@@ -4,6 +4,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
+#import <QuartzCore/QuartzCore.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <objc/runtime.h>
 #include <fcntl.h>
@@ -421,9 +422,9 @@ int cliply_open_path(const char *path) {
     }
 }
 
-/// Clamps a picker window (width x height, top-left CG screen coordinates) onto
-/// the visible frame of the display containing the anchor point.
-void cliply_clamp_picker_origin(
+/// Centers a picker window in the upper-center (Spotlight/Raycast style) of the display
+/// containing `(anchor_x, anchor_y)` in top-left CG screen coordinates.
+void cliply_center_picker_origin(
     double anchor_x,
     double anchor_y,
     double win_w,
@@ -438,7 +439,6 @@ void cliply_clamp_picker_origin(
         NSScreen *primary = [NSScreen screens].firstObject;
         double primary_h = primary ? primary.frame.size.height : 900.0;
 
-        // Convert CG top-left point to AppKit bottom-left coordinates for screen matching.
         NSPoint akPoint = NSMakePoint(anchor_x, primary_h - anchor_y);
         NSScreen *target = nil;
         for (NSScreen *screen in [NSScreen screens]) {
@@ -451,8 +451,8 @@ void cliply_clamp_picker_origin(
             target = [NSScreen mainScreen] ?: primary;
         }
         if (!target) {
-            *out_x = anchor_x;
-            *out_y = anchor_y;
+            *out_x = 320.0;
+            *out_y = 140.0;
             return;
         }
         NSRect vis = target.visibleFrame;
@@ -462,16 +462,13 @@ void cliply_clamp_picker_origin(
         double vis_bottom_cg = primary_h - vis.origin.y;
         double margin = 12.0;
 
-        double x = anchor_x + 8.0;
-        double y = anchor_y + 10.0;
+        double x = vis_left + (vis.size.width - win_w) * 0.5;
+        double y = vis_top_cg + fmax(24.0, (vis.size.height - win_h) * 0.20);
         if (x + win_w > vis_right - margin) {
             x = vis_right - win_w - margin;
         }
         if (x < vis_left + margin) {
             x = vis_left + margin;
-        }
-        if (y + win_h > vis_bottom_cg - margin) {
-            y = anchor_y - win_h - 10.0;
         }
         if (y + win_h > vis_bottom_cg - margin) {
             y = vis_bottom_cg - win_h - margin;
@@ -481,6 +478,86 @@ void cliply_clamp_picker_origin(
         }
         *out_x = x;
         *out_y = y;
+    }
+}
+
+/// Clamps an existing picker origin (top-left CG screen coordinates) onto the visible
+/// frame of its display so a user-dragged position never gets lost off-screen.
+void cliply_clamp_picker_origin(
+    double origin_x,
+    double origin_y,
+    double win_w,
+    double win_h,
+    double *out_x,
+    double *out_y
+) {
+    if (!out_x || !out_y) {
+        return;
+    }
+    @autoreleasepool {
+        NSScreen *primary = [NSScreen screens].firstObject;
+        double primary_h = primary ? primary.frame.size.height : 900.0;
+
+        // Match screen using the window center so near-edge drags stay on their display.
+        NSPoint akCenter = NSMakePoint(origin_x + win_w * 0.5, primary_h - (origin_y + win_h * 0.5));
+        NSScreen *target = nil;
+        for (NSScreen *screen in [NSScreen screens]) {
+            if (NSPointInRect(akCenter, screen.frame)) {
+                target = screen;
+                break;
+            }
+        }
+        if (!target) {
+            target = [NSScreen mainScreen] ?: primary;
+        }
+        if (!target) {
+            *out_x = origin_x;
+            *out_y = origin_y;
+            return;
+        }
+        NSRect vis = target.visibleFrame;
+        double vis_left = vis.origin.x;
+        double vis_right = vis.origin.x + vis.size.width;
+        double vis_top_cg = primary_h - (vis.origin.y + vis.size.height);
+        double vis_bottom_cg = primary_h - vis.origin.y;
+        double margin = 12.0;
+
+        double x = origin_x;
+        double y = origin_y;
+        if (x + win_w > vis_right - margin) {
+            x = vis_right - win_w - margin;
+        }
+        if (x < vis_left + margin) {
+            x = vis_left + margin;
+        }
+        if (y + win_h > vis_bottom_cg - margin) {
+            y = vis_bottom_cg - win_h - margin;
+        }
+        if (y < vis_top_cg + margin) {
+            y = vis_top_cg + margin;
+        }
+        *out_x = x;
+        *out_y = y;
+    }
+}
+
+/// Reads the current window top-left origin in CG screen coordinates. Returns 1 on success.
+int cliply_window_origin_top_left(void *ns_view_ptr, double *out_x, double *out_y) {
+    if (!ns_view_ptr || !out_x || !out_y) {
+        return 0;
+    }
+    @autoreleasepool {
+        NSView *view = (__bridge NSView *)ns_view_ptr;
+        NSWindow *window = [view window];
+        if (!window) {
+            return 0;
+        }
+        NSScreen *primary = [NSScreen screens].firstObject;
+        double primary_h = primary ? primary.frame.size.height : 900.0;
+        NSRect frame = window.frame;
+        *out_x = frame.origin.x;
+        *out_y = primary_h - (frame.origin.y + frame.size.height);
+        return 1;
     }
 }
 
@@ -643,8 +720,69 @@ int cliply_write_lazy_image_to_pasteboard(
     }
 }
 
-/// Applies native macOS 26 Liquid Glass (`NSGlassEffectView`) behind the winit
-/// content view, falling back gracefully to `NSVisualEffectView` on macOS 14–15.
+static NSView *cliply_passthrough_hit_test(id self, SEL _cmd, NSPoint point) {
+    (void)self;
+    (void)_cmd;
+    (void)point;
+    return nil;
+}
+
+static Class cliply_glass_backdrop_class(void) {
+    static Class cls = Nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Class base = NSClassFromString(@"NSGlassEffectView");
+        if (!base) {
+            return;
+        }
+        Class sub = objc_allocateClassPair(base, "CliplyGlassBackdropView", 0);
+        if (!sub) {
+            return;
+        }
+        Method m = class_getInstanceMethod(base, @selector(hitTest:));
+        const char *types = m ? method_getTypeEncoding(m) : "@@:{CGPoint=dd}";
+        class_addMethod(sub, @selector(hitTest:), (IMP)cliply_passthrough_hit_test, types);
+        objc_registerClassPair(sub);
+        cls = sub;
+    });
+    return cls;
+}
+
+@interface CliplyVisualEffectBackdropView : NSVisualEffectView
+@end
+
+@implementation CliplyVisualEffectBackdropView
+- (NSView *)hitTest:(NSPoint)point {
+    (void)point;
+    return nil;
+}
+@end
+
+/// Synchronizes macOS NSWindow appearance (`0` = System, `1` = Light Aqua, `2` = Dark Aqua)
+/// so native titlebars, `NSGlassEffectView`, and `NSVisualEffectView` match the user's chosen theme.
+void cliply_set_window_appearance(void *ns_view_ptr, int theme_mode) {
+    if (!ns_view_ptr) {
+        return;
+    }
+    @autoreleasepool {
+        NSView *view = (__bridge NSView *)ns_view_ptr;
+        NSWindow *window = [view window];
+        if (!window) {
+            return;
+        }
+        if (theme_mode == 1) {
+            window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+        } else if (theme_mode == 2) {
+            window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        } else {
+            window.appearance = nil;
+        }
+    }
+}
+
+/// Applies native macOS 26 Liquid Glass (`NSGlassEffectView`) behind the softbuffer
+/// layer WITHOUT replacing `window.contentView` (`WinitView`), preserving winit's
+/// `WindowDelegate::view()` invariant and falling back to `NSVisualEffectView` on macOS 14–15.
 /// Passing `enable_glass == 0` leaves opaque Inkstone windows untouched.
 void cliply_apply_window_material(void *ns_view_ptr, int enable_glass, double corner_radius) {
     if (!enable_glass || !ns_view_ptr) {
@@ -660,47 +798,77 @@ void cliply_apply_window_material(void *ns_view_ptr, int enable_glass, double co
         NSView *existing = objc_getAssociatedObject(window, kGlassInstalledKey);
         if (existing) {
             if (@available(macOS 26.0, *)) {
-                if ([existing isKindOfClass:[NSGlassEffectView class]]) {
+                Class glassBase = NSClassFromString(@"NSGlassEffectView");
+                if (glassBase && [existing isKindOfClass:glassBase]) {
                     ((NSGlassEffectView *)existing).cornerRadius = (CGFloat)corner_radius;
                 }
+            }
+            if (existing.layer) {
+                existing.layer.zPosition = -1000.0;
             }
             return;
         }
 
         [window setOpaque:NO];
         [window setBackgroundColor:[NSColor clearColor]];
-        [window setHasShadow:YES];
-        winitView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        if (corner_radius > 0.0) {
+            // Strip winit's `NSWindowStyleMaskMiniaturizable` so AppKit does not draw a
+            // rectangular 1px window border outside our rounded Liquid Glass corners.
+            [window setStyleMask:NSWindowStyleMaskBorderless];
+        }
+        winitView.wantsLayer = YES;
+        if (corner_radius > 0.0 && winitView.layer) {
+            winitView.layer.cornerRadius = (CGFloat)corner_radius;
+            winitView.layer.cornerCurve = kCACornerCurveContinuous;
+            winitView.layer.masksToBounds = YES;
+        }
 
-        NSView *inner = winitView;
+        NSView *backdrop = nil;
+        BOOL using_liquid_glass = NO;
         if (@available(macOS 26.0, *)) {
-            if (NSClassFromString(@"NSGlassEffectView") != nil) {
-                NSGlassEffectView *glass = [[NSGlassEffectView alloc] initWithFrame:inner.frame];
+            Class glassCls = cliply_glass_backdrop_class();
+            if (glassCls != Nil) {
+                NSGlassEffectView *glass = [[glassCls alloc] initWithFrame:winitView.bounds];
                 glass.style = NSGlassEffectViewStyleRegular;
                 glass.cornerRadius = (CGFloat)corner_radius;
                 glass.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-                [window setContentView:glass];
-                glass.contentView = inner;
-                [window makeFirstResponder:inner];
-                objc_setAssociatedObject(window, kGlassInstalledKey, glass, OBJC_ASSOCIATION_ASSIGN);
-                return;
+                glass.wantsLayer = YES;
+                if (corner_radius > 0.0 && glass.layer) {
+                    glass.layer.cornerCurve = kCACornerCurveContinuous;
+                }
+                backdrop = glass;
+                using_liquid_glass = YES;
             }
         }
-
-        NSVisualEffectView *fx = [[NSVisualEffectView alloc] initWithFrame:inner.frame];
-        fx.material = NSVisualEffectMaterialPopover;
-        fx.blendingMode = NSVisualEffectBlendingModeBehindWindow;
-        fx.state = NSVisualEffectStateActive;
-        fx.wantsLayer = YES;
-        if (corner_radius > 0.0) {
-            fx.layer.cornerRadius = (CGFloat)corner_radius;
-            fx.layer.masksToBounds = YES;
+        if (!backdrop) {
+            CliplyVisualEffectBackdropView *fx =
+                [[CliplyVisualEffectBackdropView alloc] initWithFrame:winitView.bounds];
+            fx.material = NSVisualEffectMaterialPopover;
+            fx.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+            fx.state = NSVisualEffectStateActive;
+            fx.wantsLayer = YES;
+            if (corner_radius > 0.0 && fx.layer) {
+                fx.layer.cornerRadius = (CGFloat)corner_radius;
+                fx.layer.cornerCurve = kCACornerCurveContinuous;
+                fx.layer.masksToBounds = YES;
+            }
+            fx.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+            backdrop = fx;
         }
-        fx.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-        [window setContentView:fx];
-        inner.frame = fx.bounds;
-        [fx addSubview:inner];
-        [window makeFirstResponder:inner];
-        objc_setAssociatedObject(window, kGlassInstalledKey, fx, OBJC_ASSOCIATION_ASSIGN);
+
+        // macOS 26 NSGlassEffectView renders its own native rounded glass edge/elevation;
+        // disabling AppKit's rectangular borderless shadow avoids a square outer rim.
+        [window setHasShadow:!(using_liquid_glass && corner_radius > 0.0)];
+
+        [winitView addSubview:backdrop positioned:NSWindowBelow relativeTo:nil];
+        if (backdrop.layer) {
+            backdrop.layer.zPosition = -1000.0;
+        }
+        [window invalidateShadow];
+        __weak NSWindow *weakWin = window;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakWin invalidateShadow];
+        });
+        objc_setAssociatedObject(window, kGlassInstalledKey, backdrop, OBJC_ASSOCIATION_ASSIGN);
     }
 }

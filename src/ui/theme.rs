@@ -1,6 +1,6 @@
 use cpui::{Color, Theme};
 
-use crate::contracts::PanelStyle;
+use crate::contracts::{PanelStyle, ThemeMode};
 
 /// Inkstone surface palette aligned with `inkstone-kit/packages/tokens/src/tokens.json`.
 /// Regions separate strictly by stepped surface fills and subtle wash opacity —
@@ -67,20 +67,22 @@ pub fn palette_for(is_dark: bool) -> InkPalette {
 }
 
 pub fn glass_paper_palette() -> InkPalette {
+    // Keep overlays feather-light so native macOS 26 Light `NSGlassEffectView` (`NSAppearanceNameAqua`)
+    // drives the authentic Apple Liquid Glass color, refraction, and translucency without milky double-frosting.
     InkPalette {
-        s1: Color::hex(0x1b1b19).alpha(0.06),
-        s2: Color::hex(0xffffff).alpha(0.22),
-        s3: Color::hex(0xffffff).alpha(0.42),
-        s4: Color::hex(0xffffff).alpha(0.58),
-        t1: Color::hex(0x161618),
-        t2: Color::hex(0x46464a),
-        t3: Color::hex(0x68686e),
+        s1: Color::hex(0x000000).alpha(0.055),
+        s2: Color::hex(0xffffff).alpha(0.04),
+        s3: Color::hex(0xffffff).alpha(0.16),
+        s4: Color::hex(0xffffff).alpha(0.46),
+        t1: Color::hex(0x111114),
+        t2: Color::hex(0x3c3c43),
+        t3: Color::hex(0x63636a),
         zhu: Color::hex(0xb03a24),
-        zhu_wash: Color::hex(0xb03a24).alpha(0.14),
-        hover_wash: Color::hex(0x1b1b19).alpha(0.06),
-        pine: Color::hex(0x3d7c5e),
+        zhu_wash: Color::hex(0xb03a24).alpha(0.13),
+        hover_wash: Color::hex(0x000000).alpha(0.055),
+        pine: Color::hex(0x2f7553),
         danger: Color::hex(0x9c2e3d),
-        danger_wash: Color::hex(0x9c2e3d).alpha(0.14),
+        danger_wash: Color::hex(0x9c2e3d).alpha(0.13),
     }
 }
 
@@ -116,28 +118,42 @@ pub fn palette_for_style(is_dark: bool, style: PanelStyle) -> InkPalette {
 }
 
 pub fn themes_for_style(style: PanelStyle) -> (Theme, Theme) {
-    match style {
+    themes_for_appearance(style, ThemeMode::System)
+}
+
+pub fn themes_for_appearance(style: PanelStyle, mode: ThemeMode) -> (Theme, Theme) {
+    let (light, dark) = match style {
         PanelStyle::Inkstone => (paper_theme(), ink_theme()),
         PanelStyle::LiquidGlass => (glass_paper_theme(), glass_ink_theme()),
+    };
+    match mode {
+        ThemeMode::System => (light, dark),
+        ThemeMode::Light => (light, light),
+        ThemeMode::Dark => (dark, dark),
     }
 }
 
 pub fn glass_paper_theme() -> Theme {
     let p = glass_paper_palette();
     let mut t = paper_theme();
-    t.background = Color::hex(0x000000).alpha(0.0);
-    t.surface = p.s3;
+    // Use white RGB with alpha 0 so `Theme::is_dark()` (luminance < 0.5) stays `false`
+    // and CPUI text antialiasing targets light glass backgrounds.
+    t.background = Color::hex(0xffffff).alpha(0.0);
+    t.surface = p.s4;
     t.muted = p.s1;
     t.foreground = p.t1;
     t.muted_foreground = p.t3;
-    t.border = Color::hex(0x1b1b19).alpha(0.06);
-    t.border_strong = Color::hex(0x1b1b19).alpha(0.14);
+    t.border = Color::hex(0x000000).alpha(0.06);
+    t.border_strong = Color::hex(0x000000).alpha(0.14);
     t.accent = p.zhu;
     t.selection = p.zhu_wash;
     t.secondary = p.s1;
     t.secondary_foreground = p.t2;
     t.danger = p.danger;
     t.success = p.pine;
+    // CPUI 0.4.3 passes `covered` inner-rect to shadow rendering unconditionally, which
+    // produces 4 dark corner notches behind translucent pills; disable widget drop shadow on glass.
+    t.shadow = Color::hex(0x000000).alpha(0.0);
     t
 }
 
@@ -145,7 +161,7 @@ pub fn glass_ink_theme() -> Theme {
     let p = glass_ink_palette();
     let mut t = ink_theme();
     t.background = Color::hex(0x000000).alpha(0.0);
-    t.surface = p.s3;
+    t.surface = Color::hex(0xffffff).alpha(0.16);
     t.muted = p.s1;
     t.foreground = p.t1;
     t.muted_foreground = p.t3;
@@ -157,6 +173,7 @@ pub fn glass_ink_theme() -> Theme {
     t.secondary_foreground = p.t2;
     t.danger = p.danger;
     t.success = p.pine;
+    t.shadow = Color::hex(0x000000).alpha(0.0);
     t
 }
 
@@ -225,4 +242,19 @@ pub fn ink_theme() -> Theme {
     t.control_height_sm = 26.0;
     t.control_height = 30.0;
     t
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glass_light_theme_reports_light_luminance_and_mode_overrides_work() {
+        assert!(!glass_paper_theme().is_dark());
+        assert!(glass_ink_theme().is_dark());
+        let (l, d) = themes_for_appearance(PanelStyle::LiquidGlass, ThemeMode::Light);
+        assert!(!l.is_dark() && !d.is_dark());
+        let (l, d) = themes_for_appearance(PanelStyle::LiquidGlass, ThemeMode::Dark);
+        assert!(l.is_dark() && d.is_dark());
+    }
 }

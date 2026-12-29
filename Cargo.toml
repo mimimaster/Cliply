@@ -1,8 +1,8 @@
 [package]
 name = "cliply"
-version = "0.1.0"
+version = "0.1.1"
 description = "Cliply — ultra-low-memory native macOS & Windows clipboard manager built with Rust + CPUI"
-license = "LicenseRef-MIT-NC"
+license = "LicenseRef-MITNC-1.0"
 edition = "2021"
 rust-version = "1.90"
 

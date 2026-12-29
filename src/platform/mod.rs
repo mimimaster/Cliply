@@ -5,7 +5,9 @@ mod windows;
 
 use std::path::Path;
 
-use crate::contracts::{AppSettings, CaptureSnapshot, IngestRejectReason, ItemDetail, PasteTarget};
+use crate::contracts::{
+    AppSettings, CaptureSnapshot, IngestRejectReason, ItemDetail, PasteTarget, ThemeMode,
+};
 use cpui::raw_window_handle::RawWindowHandle;
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 use cpui::Waker;
@@ -229,38 +231,63 @@ pub fn post_cmd_v() -> bool {
     }
 }
 
-pub fn picker_origin(width: f64, height: f64) -> (f32, f32) {
+pub fn picker_origin(width: f64, height: f64, saved: Option<(f32, f32)>) -> (f32, f32) {
     #[cfg(target_os = "macos")]
     {
-        macos::picker_origin(width, height)
+        macos::picker_origin(width, height, saved)
     }
     #[cfg(target_os = "windows")]
     {
-        windows::picker_origin(width, height)
+        windows::picker_origin(width, height, saved)
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = (width, height);
-        (240.0, 180.0)
+        saved.unwrap_or((240.0, 180.0))
     }
 }
 
-pub fn configure_picker_window(handle: RawWindowHandle, glass: bool) {
+pub fn window_origin(handle: RawWindowHandle) -> Option<(f32, f32)> {
     #[cfg(target_os = "macos")]
-    macos::configure_picker_window(handle, glass);
+    {
+        macos::window_origin(handle)
+    }
     #[cfg(target_os = "windows")]
-    windows::configure_picker_window(handle, glass);
+    {
+        windows::window_origin(handle)
+    }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let _ = (handle, glass);
+    {
+        let _ = handle;
+        None
+    }
 }
 
-pub fn configure_manager_window(handle: RawWindowHandle, glass: bool) {
+pub fn set_window_appearance(handle: RawWindowHandle, theme_mode: ThemeMode) {
     #[cfg(target_os = "macos")]
-    macos::configure_manager_window(handle, glass);
+    macos::set_window_appearance(handle, theme_mode);
     #[cfg(target_os = "windows")]
-    windows::configure_manager_window(handle, glass);
+    windows::set_window_appearance(handle, theme_mode);
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let _ = (handle, glass);
+    let _ = (handle, theme_mode);
+}
+
+pub fn configure_picker_window(handle: RawWindowHandle, glass: bool, theme_mode: ThemeMode) {
+    #[cfg(target_os = "macos")]
+    macos::configure_picker_window(handle, glass, theme_mode);
+    #[cfg(target_os = "windows")]
+    windows::configure_picker_window(handle, glass, theme_mode);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let _ = (handle, glass, theme_mode);
+}
+
+pub fn configure_manager_window(handle: RawWindowHandle, glass: bool, theme_mode: ThemeMode) {
+    #[cfg(target_os = "macos")]
+    macos::configure_manager_window(handle, glass, theme_mode);
+    #[cfg(target_os = "windows")]
+    windows::configure_manager_window(handle, glass, theme_mode);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let _ = (handle, glass, theme_mode);
 }
 
 pub fn make_thumbnail_png(bytes: &[u8], max_px: u32) -> Result<(Vec<u8>, u32, u32), String> {

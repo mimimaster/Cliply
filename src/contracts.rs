@@ -116,6 +116,15 @@ pub enum PanelStyle {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
 pub enum ClearScope {
     Last5Minutes,
     Last15Minutes,
@@ -150,6 +159,7 @@ pub struct AppSettings {
     pub manager_shortcut: String,
     pub tray_click: TrayClickAction,
     pub panel_style: PanelStyle,
+    pub theme_mode: ThemeMode,
     pub launch_at_login: bool,
     pub ignored_bundle_ids: Vec<String>,
     pub ignored_utis: Vec<String>,
@@ -173,6 +183,7 @@ impl Default for AppSettings {
             manager_shortcut: "mod-alt-v".to_string(),
             tray_click: TrayClickAction::Picker,
             panel_style: PanelStyle::Inkstone,
+            theme_mode: ThemeMode::System,
             launch_at_login: false,
             ignored_bundle_ids: DEFAULT_IGNORED_BUNDLE_IDS
                 .iter()
@@ -587,15 +598,19 @@ mod tests {
     fn panel_style_defaults_to_inkstone_for_legacy_json_and_roundtrips() {
         let legacy: AppSettings = serde_json::from_str(r#"{"max_items": 250}"#).unwrap();
         assert_eq!(legacy.panel_style, PanelStyle::Inkstone);
+        assert_eq!(legacy.theme_mode, ThemeMode::System);
         assert_eq!(legacy.max_items, 250);
 
         let glass = AppSettings {
             panel_style: PanelStyle::LiquidGlass,
+            theme_mode: ThemeMode::Light,
             ..Default::default()
         };
         let raw = serde_json::to_string(&glass).unwrap();
         assert!(raw.contains(r#""panel_style":"liquid_glass""#));
+        assert!(raw.contains(r#""theme_mode":"light""#));
         let restored: AppSettings = serde_json::from_str(&raw).unwrap();
         assert_eq!(restored.panel_style, PanelStyle::LiquidGlass);
+        assert_eq!(restored.theme_mode, ThemeMode::Light);
     }
 }

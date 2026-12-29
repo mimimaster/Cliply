@@ -4,7 +4,7 @@ use cpui_icons::IconName;
 
 use crate::contracts::{
     AppSettings, ClearScope, FilterKind, ItemDetail, ItemKind, ItemSummary, PanelStyle,
-    StorageStats, TrayClickAction, THUMB_MAX_PX,
+    StorageStats, ThemeMode, TrayClickAction, THUMB_MAX_PX,
 };
 use crate::media::BoundedBitmapCache;
 use crate::platform;
@@ -133,7 +133,11 @@ impl ManagerState {
         let is_glass = self.settings_draft.panel_style == PanelStyle::LiquidGlass;
         if !self.configured {
             if let Ok(handle) = ui.window_handle() {
-                platform::configure_manager_window(handle.as_raw(), is_glass);
+                platform::configure_manager_window(
+                    handle.as_raw(),
+                    is_glass,
+                    self.settings_draft.theme_mode,
+                );
                 self.configured = true;
             }
         }
@@ -924,6 +928,20 @@ impl ManagerState {
                                     );
                                 }) {
                                     self.settings_draft.panel_style = style;
+                                    dirty = true;
+                                }
+                            });
+                        ui.row()
+                            .style(Style::row().w_fill().items_center().justify_between().gap(10.0))
+                            .children(|ui| {
+                                ui.text("主题颜色").text_color(p.t1);
+                                let mut mode = self.settings_draft.theme_mode;
+                                if ui.segmented(&mut mode).small().children(|g| {
+                                    g.item(ThemeMode::System, "跟随系统");
+                                    g.item(ThemeMode::Light, "浅色");
+                                    g.item(ThemeMode::Dark, "深色");
+                                }) {
+                                    self.settings_draft.theme_mode = mode;
                                     dirty = true;
                                 }
                             });

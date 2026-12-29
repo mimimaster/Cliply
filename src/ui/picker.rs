@@ -2,7 +2,9 @@ use cpui::raw_window_handle::HasWindowHandle;
 use cpui::{Bitmap, Color, Key, Shortcut, Style, Ui};
 use cpui_icons::IconName;
 
-use crate::contracts::{FilterKind, ItemDetail, ItemKind, ItemSummary, PanelStyle, THUMB_MAX_PX};
+use crate::contracts::{
+    FilterKind, ItemDetail, ItemKind, ItemSummary, PanelStyle, ThemeMode, THUMB_MAX_PX,
+};
 use crate::media::BoundedBitmapCache;
 use crate::platform;
 use crate::ui::shared::{
@@ -30,6 +32,7 @@ pub enum PickerAction {
     Delete {
         id: i64,
     },
+    ClearUnpinned,
     OpenManager,
     RequestPreview {
         id: i64,
@@ -46,10 +49,13 @@ pub struct PickerState {
     pub total_count: usize,
     pub selected_index: usize,
     pub show_preview: bool,
+    pub preview_auto_opened: bool,
     pub preview_detail: Option<ItemDetail>,
     pub preview_bitmap: Option<Bitmap>,
     pub configured: bool,
     pub was_focused_once: bool,
+    pub opened_origin: Option<(f32, f32)>,
+    pub last_origin: Option<(f32, f32)>,
     pub status_hint: Option<String>,
     pub last_revision: u64,
     pub last_query_text: String,
@@ -70,6 +76,7 @@ pub struct PickerViewContext<'a> {
     pub prefer_plain: bool,
     pub ax_trusted: bool,
     pub panel_style: PanelStyle,
+    pub theme_mode: ThemeMode,
     pub quota_warning: Option<&'a str>,
 }
 
@@ -82,10 +89,13 @@ impl PickerState {
             total_count: 0,
             selected_index: 0,
             show_preview: false,
+            preview_auto_opened: false,
             preview_detail: None,
             preview_bitmap: None,
             configured: false,
             was_focused_once: false,
+            opened_origin: None,
+            last_origin: None,
             status_hint: None,
             last_revision: 0,
             last_query_text: String::new(),
@@ -96,6 +106,20 @@ impl PickerState {
 
     pub fn selected_id(&self) -> Option<i64> {
         self.items.get(self.selected_index).map(|i| i.id)
+    }
+
+    fn sync_filter_preview(&mut self) {
+        if self.filter == FilterKind::Image {
+            if !self.show_preview {
+                self.show_preview = true;
+                self.preview_auto_opened = true;
+            }
+        } else if self.preview_auto_opened {
+            self.show_preview = false;
+            self.preview_auto_opened = false;
+            self.preview_bitmap = None;
+            self.preview_detail = None;
+        }
     }
 
     pub fn apply_page(&mut self, items: Vec<ItemSummary>, total_count: usize, revision: u64) {
@@ -142,13 +166,17 @@ impl PickerState {
             prefer_plain,
             ax_trusted,
             panel_style,
+            theme_mode,
             quota_warning,
         } = ctx;
         let is_glass = panel_style == PanelStyle::LiquidGlass;
-        if !self.configured {
-            if let Ok(handle) = ui.window_handle() {
-                platform::configure_picker_window(handle.as_raw(), is_glass);
+        if let Ok(handle) = ui.window_handle() {
+            if !self.configured {
+                platform::configure_picker_window(handle.as_raw(), is_glass, theme_mode);
                 self.configured = true;
+            }
+            if let Some(origin) = platform::window_origin(handle.as_raw()) {
+                self.last_origin = Some(origin);
             }
         }
 
@@ -209,6 +237,7 @@ impl PickerState {
                 self.filter = FILTERS[(idx + FILTERS.len() - 1) % FILTERS.len()];
                 self.selected_index = 0;
                 self.scroll_pending = true;
+                self.sync_filter_preview();
                 action = PickerAction::QueryChanged;
             } else if is_cmd_right || is_ctrl_tab {
                 let _ = ui.take_key(Key::Right);
@@ -217,10 +246,12 @@ impl PickerState {
                 self.filter = FILTERS[(idx + 1) % FILTERS.len()];
                 self.selected_index = 0;
                 self.scroll_pending = true;
+                self.sync_filter_preview();
                 action = PickerAction::QueryChanged;
             } else if ui.take_key(Key::Escape) {
                 if self.show_preview {
                     self.show_preview = false;
+                    self.preview_auto_opened = false;
                     self.preview_bitmap = None;
                     self.preview_detail = None;
                 } else {
@@ -252,6 +283,7 @@ impl PickerState {
             {
                 let _ = ui.take_key(Key::Space);
                 self.show_preview = !self.show_preview;
+                self.preview_auto_opened = false;
                 if self.show_preview {
                     if let Some(id) = self.selected_id() {
                         action = PickerAction::RequestPreview { id };
@@ -323,7 +355,7 @@ impl PickerState {
                     .rounded(if is_glass { 14.0 } else { 0.0 }),
             )
             .children(|ui| {
-                // 1. Search band (s3 elevated tonal surface, zero outer card/border)
+                // 1. Search band (s3 elevated tonal surface, draggable title area)
                 let _search_focused = ui
                     .row()
                     .style(
@@ -333,8 +365,10 @@ impl PickerState {
                             .gap(8.0)
                             .px(12.0)
                             .py(10.0)
-                            .bg(p.s3),
+                            .bg(p.s3)
+                            .rounded_t(if is_glass { 14.0 } else { 0.0 }),
                     )
+                    .drag_window()
                     .children(|ui| {
                         ui.icon(IconName::Search).size(15.0).text_color(p.t3);
                         let resp = ui
@@ -374,11 +408,25 @@ impl PickerState {
                         resp.focused()
                     });
 
-                // 2. Filter strip (s2 base tone, pure background separation)
+                // 2. Filter strip (s2 base tone, pure background separation; transparent on glass to avoid double-alpha seam)
                 ui.column()
-                    .style(Style::column().w_fill().px(10.0).py(6.0).gap(6.0).bg(p.s2))
+                    .style(
+                        Style::column()
+                            .w_fill()
+                            .px(10.0)
+                            .py(6.0)
+                            .gap(6.0)
+                            .bg(if is_glass {
+                                Color::hex(0x000000).alpha(0.0)
+                            } else {
+                                p.s2
+                            }),
+                    )
                     .children(|ui| {
                         if filter_bar(ui, &mut self.filter) {
+                            self.selected_index = 0;
+                            self.scroll_pending = true;
+                            self.sync_filter_preview();
                             action = PickerAction::QueryChanged;
                         }
                         if paused {
@@ -407,14 +455,14 @@ impl PickerState {
                                         .style(Style::row().items_center().gap(6.0))
                                         .children(|ui| {
                                             ui.icon(IconName::Info).size(13.0).text_color(p.zhu);
-                                            ui.text("未授辅助功能：回车将复制")
+                                            ui.text("未开自动粘贴：需手动 ⌘V")
                                                 .text_sm()
                                                 .text_color(p.zhu);
                                         });
                                     ui.row()
                                         .style(Style::row().items_center().gap(4.0))
                                         .children(|ui| {
-                                            if ui.button("去授权").ghost().small().clicked() {
+                                            if ui.button("去开启").ghost().small().clicked() {
                                                 action = PickerAction::RequestAccessibility;
                                             }
                                             if ui.button("改用仅复制").ghost().small().clicked()
@@ -507,11 +555,16 @@ impl PickerState {
                 // 4. Optional lightweight preview drawer (flat s3 tone, zero borders)
                 if self.show_preview {
                     if let Some(item) = self.items.get(self.selected_index) {
+                        let drawer_max_h = if item.kind == ItemKind::Image {
+                            194.0
+                        } else {
+                            168.0
+                        };
                         ui.column()
                             .style(
                                 Style::column()
                                     .w_fill()
-                                    .max_h(168.0)
+                                    .max_h(drawer_max_h)
                                     .p(10.0)
                                     .gap(6.0)
                                     .bg(p.s3),
@@ -531,7 +584,7 @@ impl PickerState {
                                 match item.kind {
                                     ItemKind::Image => {
                                         if let Some(ref bmp) = self.preview_bitmap {
-                                            ui.image(bmp).size(340.0, 124.0);
+                                            ui.image(bmp).size(356.0, 148.0);
                                         } else {
                                             ui.text("正在加载预览…").text_sm().text_color(p.t3);
                                         }
@@ -560,7 +613,7 @@ impl PickerState {
                     }
                 }
 
-                // 5. Minimal footer hint bar (s1 grounded band)
+                // 5. Minimal footer hint bar (s1 grounded band, also draggable)
                 ui.row()
                     .style(
                         Style::row()
@@ -570,13 +623,15 @@ impl PickerState {
                             .px(10.0)
                             .py(5.0)
                             .gap(6.0)
-                            .bg(p.s1),
+                            .bg(p.s1)
+                            .rounded_b(if is_glass { 14.0 } else { 0.0 }),
                     )
+                    .drag_window()
                     .children(|ui| {
                         let left = if let Some(ref msg) = self.status_hint {
                             msg.as_str()
                         } else if auto_paste && ax_trusted {
-                            "↵ 粘贴 · ⇧↵ 纯文本 · ⌥↵ 复制"
+                            "↵ 粘贴 · ⇧↵ 纯文本"
                         } else {
                             "↵ 复制 · ⇧↵ 纯文本"
                         };
@@ -584,6 +639,16 @@ impl PickerState {
                         ui.row()
                             .style(Style::row().items_center().gap(4.0))
                             .children(|ui| {
+                                if self.total_count > 0
+                                    && ui
+                                        .button("清空")
+                                        .ghost()
+                                        .small()
+                                        .tooltip("一键清空历史（保留置顶）")
+                                        .clicked()
+                                {
+                                    action = PickerAction::ClearUnpinned;
+                                }
                                 let mode_label = if auto_paste {
                                     "自动粘贴"
                                 } else {

@@ -1,4 +1,4 @@
-use cliply::contracts::{FilterKind, ItemKind, ItemSummary, PanelStyle};
+use cliply::contracts::{FilterKind, ItemKind, ItemSummary, PanelStyle, ThemeMode};
 use cliply::media::BoundedBitmapCache;
 use cliply::ui::picker::{
     PickerAction, PickerState, PickerViewContext, PICKER_HEIGHT, PICKER_WIDTH,
@@ -44,6 +44,7 @@ impl App for PickerHarness {
                 prefer_plain: false,
                 ax_trusted: true,
                 panel_style: PanelStyle::Inkstone,
+                theme_mode: ThemeMode::System,
                 quota_warning: None,
             },
         );
@@ -168,6 +169,22 @@ fn picker_arrows_enter_filter_and_space_work_while_search_input_autofocused() {
             .any(|a| matches!(a, PickerAction::RequestThumbs(ids) if ids.contains(&10))),
         "Image rows without thumb_path must still trigger on-demand thumbnail rebuild"
     );
+
+    // Switching to FilterKind::Image must auto-open preview, and switching away auto-closes it.
+    app.picker.show_preview = false;
+    app.picker.preview_auto_opened = false;
+    app.picker.filter = FilterKind::Text;
+    ctx.input.push_shortcut(Shortcut::command(Key::Right));
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(app.picker.filter, FilterKind::Image);
+    assert!(app.picker.show_preview);
+    assert!(app.picker.preview_auto_opened);
+
+    ctx.input.push_shortcut(Shortcut::command(Key::Right));
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(app.picker.filter, FilterKind::File);
+    assert!(!app.picker.show_preview);
+    assert!(!app.picker.preview_auto_opened);
 
     // Clearing list via apply_page must drop preview state immediately.
     app.picker.show_preview = true;

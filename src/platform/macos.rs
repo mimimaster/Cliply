@@ -25,7 +25,7 @@ use objc2_foundation::{NSArray, NSData, NSSize, NSString, NSURL};
 
 use crate::contracts::{
     now_ms, AppSettings, CapturePayload, CaptureSnapshot, IngestRejectReason, ItemDetail, ItemKind,
-    SourceApp, MAX_IMAGE_DIMENSION, SELF_WRITE_UTI, THUMB_MAX_PX,
+    SourceApp, ThemeMode, MAX_IMAGE_DIMENSION, SELF_WRITE_UTI, THUMB_MAX_PX,
 };
 use crate::platform::{PollOutcome, TrayEvent};
 
@@ -57,7 +57,6 @@ extern "C" {
     fn cliply_release_memory_pressure();
     fn cliply_ax_is_trusted() -> c_int;
     fn cliply_ax_request_trust() -> c_int;
-    fn cliply_ax_caret_point(out_x: *mut f64, out_y: *mut f64) -> c_int;
     fn cliply_post_cmd_v() -> c_int;
     fn cliply_imageio_make_thumbnail(
         bytes: *const u8,
@@ -99,7 +98,7 @@ extern "C" {
     ) -> c_int;
     fn cliply_reveal_in_finder(path: *const c_char) -> c_int;
     fn cliply_open_path(path: *const c_char) -> c_int;
-    fn cliply_clamp_picker_origin(
+    fn cliply_center_picker_origin(
         anchor_x: f64,
         anchor_y: f64,
         win_w: f64,
@@ -107,11 +106,25 @@ extern "C" {
         out_x: *mut f64,
         out_y: *mut f64,
     );
+    fn cliply_clamp_picker_origin(
+        origin_x: f64,
+        origin_y: f64,
+        win_w: f64,
+        win_h: f64,
+        out_x: *mut f64,
+        out_y: *mut f64,
+    );
+    fn cliply_window_origin_top_left(
+        ns_view_ptr: *mut c_void,
+        out_x: *mut f64,
+        out_y: *mut f64,
+    ) -> c_int;
     fn cliply_write_lazy_image_to_pasteboard(
         blob_path: *const c_char,
         self_marker_uti: *const c_char,
         out_change_count: *mut i64,
     ) -> c_int;
+    fn cliply_set_window_appearance(ns_view_ptr: *mut c_void, theme_mode: c_int);
     fn cliply_apply_window_material(
         ns_view_ptr: *mut c_void,
         enable_glass: c_int,
@@ -201,32 +214,62 @@ fn mouse_global_points() -> Option<(f64, f64)> {
     }
 }
 
-pub fn picker_origin(width: f64, height: f64) -> (f32, f32) {
-    let (mut ax_x, mut ax_y) = (0.0f64, 0.0f64);
-    let anchor = if unsafe { cliply_ax_caret_point(&mut ax_x, &mut ax_y) } != 0 {
-        (ax_x, ax_y)
-    } else {
-        mouse_global_points().unwrap_or((520.0, 260.0))
-    };
+pub fn picker_origin(width: f64, height: f64, saved: Option<(f32, f32)>) -> (f32, f32) {
+    if let Some((sx, sy)) = saved {
+        let (mut ox, mut oy) = (sx as f64, sy as f64);
+        unsafe {
+            cliply_clamp_picker_origin(sx as f64, sy as f64, width, height, &mut ox, &mut oy);
+        }
+        return (ox as f32, oy as f32);
+    }
+    let anchor = mouse_global_points().unwrap_or((520.0, 260.0));
     let (mut ox, mut oy) = (anchor.0, anchor.1);
     unsafe {
-        cliply_clamp_picker_origin(anchor.0, anchor.1, width, height, &mut ox, &mut oy);
+        cliply_center_picker_origin(anchor.0, anchor.1, width, height, &mut ox, &mut oy);
     }
     (ox as f32, oy as f32)
 }
 
-pub fn configure_picker_window(handle: RawWindowHandle, glass: bool) {
+pub fn window_origin(handle: RawWindowHandle) -> Option<(f32, f32)> {
+    let RawWindowHandle::AppKit(appkit) = handle else {
+        return None;
+    };
+    let (mut x, mut y) = (0.0f64, 0.0f64);
+    let ok = unsafe { cliply_window_origin_top_left(appkit.ns_view.as_ptr(), &mut x, &mut y) };
+    (ok != 0).then_some((x as f32, y as f32))
+}
+
+fn theme_mode_code(mode: ThemeMode) -> c_int {
+    match mode {
+        ThemeMode::System => 0,
+        ThemeMode::Light => 1,
+        ThemeMode::Dark => 2,
+    }
+}
+
+pub fn set_window_appearance(handle: RawWindowHandle, theme_mode: ThemeMode) {
+    let RawWindowHandle::AppKit(appkit) = handle else {
+        return;
+    };
+    unsafe {
+        cliply_set_window_appearance(appkit.ns_view.as_ptr(), theme_mode_code(theme_mode));
+    }
+}
+
+pub fn configure_picker_window(handle: RawWindowHandle, glass: bool, theme_mode: ThemeMode) {
     let RawWindowHandle::AppKit(appkit) = handle else {
         return;
     };
     let view_ptr = appkit.ns_view.as_ptr();
     unsafe {
         cliply_enable_first_mouse(view_ptr);
+        cliply_set_window_appearance(view_ptr, theme_mode_code(theme_mode));
         let view = &*(view_ptr as *const NSView);
         let Some(window): Option<Retained<NSWindow>> = view.window() else {
             return;
         };
         window.setLevel(NSStatusWindowLevel);
+        window.setMovableByWindowBackground(true);
         window.setCollectionBehavior(
             NSWindowCollectionBehavior::CanJoinAllSpaces
                 | NSWindowCollectionBehavior::FullScreenAuxiliary
@@ -239,13 +282,14 @@ pub fn configure_picker_window(handle: RawWindowHandle, glass: bool) {
     }
 }
 
-pub fn configure_manager_window(handle: RawWindowHandle, glass: bool) {
+pub fn configure_manager_window(handle: RawWindowHandle, glass: bool, theme_mode: ThemeMode) {
     let RawWindowHandle::AppKit(appkit) = handle else {
         return;
     };
     let view_ptr = appkit.ns_view.as_ptr();
     unsafe {
         cliply_enable_first_mouse(view_ptr);
+        cliply_set_window_appearance(view_ptr, theme_mode_code(theme_mode));
         if glass {
             cliply_apply_window_material(view_ptr, 1, 0.0);
         }
