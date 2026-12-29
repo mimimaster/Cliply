@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "windows")]
@@ -9,7 +11,7 @@ use crate::contracts::{
     AppSettings, CaptureSnapshot, IngestRejectReason, ItemDetail, PasteTarget, ThemeMode,
 };
 use cpui::raw_window_handle::RawWindowHandle;
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 use cpui::Waker;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,13 +37,16 @@ pub use macos::MacTray as PlatformTray;
 #[cfg(target_os = "windows")]
 pub use windows::WinTray as PlatformTray;
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(target_os = "linux")]
+pub use linux::LinuxTray as PlatformTray;
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 pub struct PlatformTray;
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 impl PlatformTray {
     pub fn install(_waker: Waker, _paused: bool, _ignore_next: bool) -> Result<Self, String> {
-        Err("tray is supported on macOS and Windows".to_string())
+        Err("tray is supported on macOS, Windows and Linux".to_string())
     }
     pub fn update_menu(&self, _paused: bool, _ignore_next: bool) {}
     pub fn drain_events(&self) -> Vec<TrayEvent> {
@@ -59,6 +64,8 @@ pub fn release_memory_pressure() {
     macos::release_memory_pressure();
     #[cfg(target_os = "windows")]
     windows::release_memory_pressure();
+    #[cfg(target_os = "linux")]
+    linux::release_memory_pressure();
 }
 
 pub fn set_dockless_background_mode() {
@@ -75,7 +82,11 @@ pub fn current_change_count() -> i64 {
     {
         windows::current_change_count()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::current_change_count()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         0
     }
@@ -95,7 +106,11 @@ pub fn poll_pasteboard(
     {
         windows::poll_pasteboard(last_seen, settings, policy_epoch, ignore_next_once)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::poll_pasteboard(last_seen, settings, policy_epoch, ignore_next_once)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         let _ = (last_seen, settings, policy_epoch, ignore_next_once);
         PollOutcome::Unchanged
@@ -111,7 +126,11 @@ pub fn write_item_to_pasteboard(detail: &ItemDetail, plain_only: bool) -> Result
     {
         windows::write_item_to_pasteboard(detail, plain_only)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::write_item_to_pasteboard(detail, plain_only)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         let _ = (detail, plain_only);
         Err("unsupported platform".to_string())
@@ -131,7 +150,13 @@ pub fn record_paste_target() -> PasteTarget {
             .map(PasteTarget::WinHwnd)
             .unwrap_or(PasteTarget::None)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::frontmost_other_window()
+            .map(PasteTarget::X11Window)
+            .unwrap_or(PasteTarget::None)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         PasteTarget::None
     }
@@ -152,7 +177,14 @@ pub fn activate_target(target: PasteTarget) -> bool {
             PasteTarget::None => false,
         }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        match target {
+            PasteTarget::X11Window(win) => linux::activate_window(win),
+            PasteTarget::None => false,
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         let _ = target;
         false
@@ -174,7 +206,14 @@ pub fn frontmost_matches(target: PasteTarget) -> bool {
             PasteTarget::None => false,
         }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        match target {
+            PasteTarget::X11Window(win) => linux::frontmost_window() == Some(win),
+            PasteTarget::None => false,
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         let _ = target;
         false
@@ -190,7 +229,11 @@ pub fn ax_is_trusted() -> bool {
     {
         true
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::ax_is_trusted()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         false
     }
@@ -205,7 +248,11 @@ pub fn ax_request_trust() -> bool {
     {
         true
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::ax_is_trusted()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         false
     }
@@ -225,7 +272,11 @@ pub fn post_cmd_v() -> bool {
     {
         windows::post_ctrl_v()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::post_ctrl_v()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         false
     }
@@ -240,7 +291,11 @@ pub fn picker_origin(width: f64, height: f64, saved: Option<(f32, f32)>) -> (f32
     {
         windows::picker_origin(width, height, saved)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::picker_origin(width, height, saved)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         let _ = (width, height);
         saved.unwrap_or((240.0, 180.0))
@@ -256,7 +311,11 @@ pub fn window_origin(handle: RawWindowHandle) -> Option<(f32, f32)> {
     {
         windows::window_origin(handle)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::window_origin(handle)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         let _ = handle;
         None
@@ -268,7 +327,9 @@ pub fn set_window_appearance(handle: RawWindowHandle, theme_mode: ThemeMode) {
     macos::set_window_appearance(handle, theme_mode);
     #[cfg(target_os = "windows")]
     windows::set_window_appearance(handle, theme_mode);
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    linux::set_window_appearance(handle, theme_mode);
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     let _ = (handle, theme_mode);
 }
 
@@ -277,7 +338,9 @@ pub fn configure_picker_window(handle: RawWindowHandle, glass: bool, theme_mode:
     macos::configure_picker_window(handle, glass, theme_mode);
     #[cfg(target_os = "windows")]
     windows::configure_picker_window(handle, glass, theme_mode);
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    linux::configure_picker_window(handle, glass, theme_mode);
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     let _ = (handle, glass, theme_mode);
 }
 
@@ -286,7 +349,9 @@ pub fn configure_manager_window(handle: RawWindowHandle, glass: bool, theme_mode
     macos::configure_manager_window(handle, glass, theme_mode);
     #[cfg(target_os = "windows")]
     windows::configure_manager_window(handle, glass, theme_mode);
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    linux::configure_manager_window(handle, glass, theme_mode);
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     let _ = (handle, glass, theme_mode);
 }
 
@@ -299,7 +364,11 @@ pub fn make_thumbnail_png(bytes: &[u8], max_px: u32) -> Result<(Vec<u8>, u32, u3
     {
         windows::make_thumbnail_png(bytes, max_px)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::make_thumbnail_png(bytes, max_px)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         let _ = (bytes, max_px);
         Err("thumbnail backend unavailable".to_string())
@@ -318,7 +387,11 @@ pub fn make_thumbnail_png_from_file(
     {
         windows::make_thumbnail_png_from_file(path, max_px)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::make_thumbnail_png_from_file(path, max_px)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         let _ = (path, max_px);
         Err("thumbnail backend unavailable".to_string())
@@ -334,7 +407,11 @@ pub fn image_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
     {
         windows::image_dimensions(bytes)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::image_dimensions(bytes)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         let _ = bytes;
         Err("image backend unavailable".to_string())
@@ -350,7 +427,11 @@ pub fn save_png_dialog(default_name: &str) -> Option<String> {
     {
         windows::save_png_dialog(default_name)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::save_png_dialog(default_name)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         let _ = default_name;
         None
@@ -366,7 +447,11 @@ pub fn reveal_in_finder(path: &Path) -> bool {
     {
         windows::reveal_in_finder(path)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::reveal_in_finder(path)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         let _ = path;
         false
@@ -382,7 +467,11 @@ pub fn open_path(path: &Path) -> bool {
     {
         windows::open_path(path)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::open_path(path)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         let _ = path;
         false
@@ -398,7 +487,11 @@ pub fn set_launch_at_login(enabled: bool) -> Result<(), String> {
     {
         windows::set_launch_at_login(enabled)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::set_launch_at_login(enabled)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         let _ = enabled;
         Ok(())
@@ -414,7 +507,11 @@ pub fn is_launch_at_login() -> bool {
     {
         windows::is_launch_at_login()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::is_launch_at_login()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         false
     }
@@ -429,7 +526,11 @@ pub fn process_footprint_bytes() -> Option<u64> {
     {
         windows::process_footprint_bytes()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::process_footprint_bytes()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         None
     }
@@ -444,7 +545,11 @@ pub fn frontmost_app_bundle_id() -> Option<String> {
     {
         windows::frontmost_app_info().bundle_id
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::frontmost_app_info().bundle_id
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         None
     }

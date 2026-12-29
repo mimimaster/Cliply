@@ -25,6 +25,9 @@ pub const DEFAULT_IGNORED_BUNDLE_IDS: &[&str] = &[
     "bitwarden.exe",
     "keepassxc.exe",
     "keepass.exe",
+    "1password",
+    "bitwarden",
+    "keepassxc",
 ];
 
 pub const DEFAULT_IGNORED_UTIS: &[&str] = &[
@@ -35,6 +38,8 @@ pub const DEFAULT_IGNORED_UTIS: &[&str] = &[
     "de.petermaurer.TransientPasteboardType",
     "ExcludeClipboardContentFromMonitorProcessing",
     "CanIncludeInClipboardHistory",
+    "x-kde-passwordmanagerhint",
+    "application/x-nspasteboard-concealed",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -387,6 +392,8 @@ pub enum PasteTarget {
     MacPid(i32),
     #[cfg(target_os = "windows")]
     WinHwnd(isize),
+    #[cfg(target_os = "linux")]
+    X11Window(u32),
     None,
 }
 

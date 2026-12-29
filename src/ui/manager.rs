@@ -202,7 +202,7 @@ impl ManagerState {
         ui.row().style(Style::row().fill().bg(p.s2)).children(|ui| {
             // Left slim navigation rail (s1 tonal surface, zero borders)
             ui.column()
-                .style(Style::column().w(176.0).h_fill().p(14.0).gap(6.0).bg(p.s1))
+                .style(Style::column().w(188.0).h_fill().p(14.0).gap(6.0).bg(p.s1))
                 .children(|ui| {
                     ui.row()
                         .style(Style::row().items_center().gap(8.0).px(8.0).py(6.0))
@@ -922,6 +922,8 @@ impl ManagerState {
                                         PanelStyle::LiquidGlass,
                                         if cfg!(target_os = "macos") {
                                             "macOS 液态玻璃"
+                                        } else if cfg!(target_os = "linux") {
+                                            "半透明通透"
                                         } else {
                                             "毛玻璃通透"
                                         },
@@ -1038,7 +1040,27 @@ impl ManagerState {
                                     });
                                 }
                             });
-                        #[cfg(not(target_os = "macos"))]
+                        #[cfg(target_os = "linux")]
+                        {
+                            ui.row()
+                                .style(Style::row().items_center().gap(6.0))
+                                .children(|ui| {
+                                    ui.icon(if ax_trusted {
+                                        IconName::ShieldCheck
+                                    } else {
+                                        IconName::Info
+                                    })
+                                    .size(15.0)
+                                    .text_color(if ax_trusted { p.pine } else { p.zhu });
+                                    ui.text(if ax_trusted {
+                                        "X11 自动粘贴就绪（无需额外系统权限）"
+                                    } else {
+                                        "Wayland 会话：自动粘贴受系统限制（回车复制，手动 Ctrl+V）"
+                                    })
+                                    .text_color(p.t1);
+                                });
+                        }
+                        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                         {
                             let _ = ax_trusted;
                             ui.row()

@@ -1,0 +1,78 @@
+name: Build Linux Packages
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional existing GitHub Release tag to attach Linux tarballs to (e.g. v0.1.2)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential pkg-config libxkbcommon-dev libfontconfig1-dev
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Format, clippy, and unit tests
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked --all-targets
+
+      - name: Package Linux tarball
+        run: |
+          chmod +x scripts/package-linux.sh
+          ./scripts/package-linux.sh
+          VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          cp "dist/Cliply-linux-${{ matrix.arch }}.tar.gz" "dist/Cliply-${VERSION}-linux-${{ matrix.arch }}.tar.gz"
+          (cd dist && sha256sum "Cliply-${VERSION}-linux-${{ matrix.arch }}.tar.gz" > "SHA256-linux-${{ matrix.arch }}.txt")
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cliply-linux-${{ matrix.arch }}
+          path: |
+            dist/Cliply-*-linux-${{ matrix.arch }}.tar.gz
+            dist/SHA256-linux-${{ matrix.arch }}.txt
+
+      - name: Attach to GitHub Release (if tag push or release_tag specified)
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ inputs.release_tag }}"
+          if [[ -z "$TAG" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "dist/Cliply-${VERSION}-linux-${{ matrix.arch }}.tar.gz" --clobber
+          fi

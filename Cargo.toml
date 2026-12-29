@@ -1,7 +1,7 @@
 [package]
 name = "cliply"
-version = "0.1.1"
-description = "Cliply — ultra-low-memory native macOS & Windows clipboard manager built with Rust + CPUI"
+version = "0.1.2"
+description = "Cliply — ultra-low-memory native macOS, Windows & Linux clipboard manager built with Rust + CPUI"
 license = "LicenseRef-MITNC-1.0"
 edition = "2021"
 rust-version = "1.90"
@@ -84,6 +84,11 @@ windows-sys = { version = "0.59", features = [
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+rusqlite = { version = "0.32", features = ["bundled"] }
+x11rb = { version = "0.13", features = ["xfixes", "xtest"] }
 
 [profile.release]
 codegen-units = 1

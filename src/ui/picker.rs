@@ -455,14 +455,22 @@ impl PickerState {
                                         .style(Style::row().items_center().gap(6.0))
                                         .children(|ui| {
                                             ui.icon(IconName::Info).size(13.0).text_color(p.zhu);
-                                            ui.text("未开自动粘贴：需手动 ⌘V")
-                                                .text_sm()
-                                                .text_color(p.zhu);
+                                            ui.text(if cfg!(target_os = "macos") {
+                                                "未开自动粘贴：需手动 ⌘V"
+                                            } else if cfg!(target_os = "linux") {
+                                                "Wayland 会话：回车复制后手动 Ctrl+V"
+                                            } else {
+                                                "未开自动粘贴：需手动 Ctrl+V"
+                                            })
+                                            .text_sm()
+                                            .text_color(p.zhu);
                                         });
                                     ui.row()
                                         .style(Style::row().items_center().gap(4.0))
                                         .children(|ui| {
-                                            if ui.button("去开启").ghost().small().clicked() {
+                                            if cfg!(target_os = "macos")
+                                                && ui.button("去开启").ghost().small().clicked()
+                                            {
                                                 action = PickerAction::RequestAccessibility;
                                             }
                                             if ui.button("改用仅复制").ghost().small().clicked()

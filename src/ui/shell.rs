@@ -961,7 +961,13 @@ impl App for CliplyApp {
             let prev = s.clone();
             match PlatformTray::install(app.waker(), s.paused, false) {
                 Ok(tray) => self.tray = Some(tray),
-                Err(err) => eprintln!("[cliply] tray unavailable: {err}"),
+                Err(err) => {
+                    eprintln!("[cliply] tray unavailable: {err}");
+                    #[cfg(target_os = "linux")]
+                    if !self.pending_open_picker && !self.pending_open_manager {
+                        self.pending_open_picker = true;
+                    }
+                }
             }
             let _ = self.sync_shortcuts_for(&app.waker(), &mut s, &prev);
             self.start_poller(app.waker());
@@ -1412,5 +1418,13 @@ pub fn run_app() -> Result<(), cpui::Error> {
     let s = store.settings();
     let (light, dark) = themes_for_appearance(s.panel_style, s.theme_mode);
     let options = Options::new("Cliply").app_id(APP_ID).themes(light, dark);
-    cpui::run_in_background(options, CliplyApp::new(store))
+    let mut app = CliplyApp::new(store);
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "--picker" => app.pending_open_picker = true,
+            "--manager" => app.pending_open_manager = true,
+            _ => {}
+        }
+    }
+    cpui::run_in_background(options, app)
 }

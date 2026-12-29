@@ -4,9 +4,9 @@
 
 # Cliply
 
-**极简、超低内存的原生跨平台剪贴板管理器（macOS & Windows）**
+**极简、超低内存的原生跨平台剪贴板管理器（macOS / Windows / Linux）**
 
-<p align="center"><a href="https://github.com/mimimaster/Cliply/releases"><img src="https://img.shields.io/github/v/release/mimimaster/Cliply?color=b43c2f&label=Release" alt="Release" height="20" /></a> <img src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows-0ea5e9" alt="Platforms" height="20" /> <img src="https://img.shields.io/badge/Stack-Rust%20%7C%20CPUI-f59e0b" alt="Stack" height="20" /> <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-blue.svg" alt="License" height="20" /></a></p>
+<p align="center"><a href="https://github.com/mimimaster/Cliply/releases"><img src="https://img.shields.io/github/v/release/mimimaster/Cliply?color=b43c2f&label=Release" alt="Release" height="20" /></a> <img src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%20%7C%20Linux-0ea5e9" alt="Platforms" height="20" /> <img src="https://img.shields.io/badge/Stack-Rust%20%7C%20CPUI-f59e0b" alt="Stack" height="20" /> <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-blue.svg" alt="License" height="20" /></a></p>
 
 <p align="center"><b>简体中文</b> | <a href="./README.en.md">English</a></p>
 
@@ -42,11 +42,12 @@
 
 ## 快速使用
 
-前往 **[GitHub Releases](https://github.com/mimimaster/Cliply/releases)** 下载 macOS `.dmg` 或 Windows 单文件 `.zip`。
+前往 **[GitHub Releases](https://github.com/mimimaster/Cliply/releases)** 下载 macOS `.dmg`、Windows 单文件 `.zip` 或 Linux `.tar.gz`（含 `x86_64` / `arm64`，解压后运行 `./install.sh` 即可安装到 `~/.local/bin` 并注册桌面入口）。
 
-- **系统权限**：仅复制零权限；macOS 如需回车自动粘贴，在「系统设置 → 隐私与安全性 → 辅助功能」勾选 `Cliply`（Windows 免授权）。
+- **系统权限**：仅复制零权限；macOS 如需回车自动粘贴，在「系统设置 → 隐私与安全性 → 辅助功能」勾选 `Cliply`（Windows 与 Linux X11 免授权）。
+- **Linux 桌面说明**：X11 下支持后台监听、自动粘贴与托盘完整体验；Wayland 下自动兼容 `wl-clipboard` 并优雅降级为「回车复制，手动 `Ctrl+V`」（支持 `cliply --picker` / `--manager` 直接唤起，精简 X11 环境需安装 `libxkbcommon-x11-0`）。
 
-| 功能 | macOS | Windows |
+| 功能 | macOS | Windows / Linux |
 | :--- | :--- | :--- |
 | 打开 / 关闭快选弹窗 | `Command + Shift + V` | `Ctrl + Shift + V` |
 | 打开 / 关闭管理面板 | `Command + Option + V` | `Ctrl + Alt + V` |
@@ -70,7 +71,7 @@
 
 | 对比项 | Cliply | Maccy | Paste | Ditto |
 | :--- | :--- | :--- | :--- | :--- |
-| 平台 | macOS / Win | macOS | macOS / iOS | Windows |
+| 平台 | macOS / Win / Linux | macOS | macOS / iOS | Windows |
 | 技术栈 | Rust + CPUI | Swift + AppKit | Swift | C++ + Win32 |
 | 存储 / 搜索 | SQLite + FTS5 | SQLite | CoreData | SQLite |
 | 图片缓存 | 落盘 + 2MB 上限 | 存库 | 卡片缓存 | 存库 |
@@ -95,6 +96,12 @@ cargo test --locked --all-targets
 .\scripts\package-windows.ps1
 ```
 
+```bash
+# Linux (x86_64 / arm64)
+cargo test --locked --all-targets
+./scripts/package-linux.sh
+```
+
 ---
 
 ## Acknowledgements
@@ -105,6 +112,7 @@ Cliply builds on these open-source projects:
 - [rusqlite](https://github.com/rusqlite/rusqlite): ergonomic Rust bindings to SQLite (WAL & FTS5 trigram) for fast offline history indexing.
 - [objc2](https://github.com/madsmtm/objc2): safe Objective-C bindings for macOS AppKit, `NSPasteboard`, and `NSStatusItem` integration.
 - [windows-rs](https://github.com/microsoft/windows-rs): official Rust Win32 bindings (`windows-sys`) for the native Windows clipboard listener, system tray, and DWM backdrop.
+- [x11rb](https://github.com/psychon/x11rb): pure-Rust X11 protocol client (`XFixes` & `XTest`) for the native Linux clipboard watcher, selection owner, and auto-paste.
 
 ---
 
