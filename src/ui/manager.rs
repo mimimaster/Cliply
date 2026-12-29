@@ -1,10 +1,12 @@
+use std::path::PathBuf;
+
 use cpui::raw_window_handle::HasWindowHandle;
-use cpui::{Bitmap, Color, Key, KeyCode, Shortcut, Style, Ui};
+use cpui::{Bitmap, Color, FileDialog, Key, KeyCode, Shortcut, Style, Ui};
 use cpui_icons::IconName;
 
 use crate::contracts::{
-    AppSettings, ClearScope, FilterKind, ItemDetail, ItemKind, ItemSummary, PanelStyle,
-    StorageStats, ThemeMode, TrayClickAction, THUMB_MAX_PX,
+    AppSettings, ClearScope, CustomFontEntry, FilterKind, ItemDetail, ItemKind, ItemSummary,
+    PanelStyle, StorageStats, ThemeMode, TrayClickAction, THUMB_MAX_PX,
 };
 use crate::media::BoundedBitmapCache;
 use crate::platform;
@@ -27,6 +29,7 @@ pub enum ManagerTab {
     #[default]
     History,
     Storage,
+    Settings,
     Privacy,
 }
 
@@ -43,6 +46,8 @@ pub enum ManagerAction {
     PurgeThumbs,
     OpenDataDir,
     UpdateSettings(AppSettings),
+    ImportFont(PathBuf),
+    DeleteFont(String),
     RequestAccessibility,
     OpenAccessibilitySettings,
     TogglePause,
@@ -61,6 +66,7 @@ pub struct ManagerState {
     pub preview_bitmap: Option<Bitmap>,
     pub stats: StorageStats,
     pub settings_draft: AppSettings,
+    pub custom_fonts: Vec<CustomFontEntry>,
     pub new_bundle_id: String,
     pub new_uti: String,
     pub pending_clear_scope: Option<ClearScope>,
@@ -72,7 +78,11 @@ pub struct ManagerState {
 }
 
 impl ManagerState {
-    pub fn new(settings: AppSettings, stats: StorageStats) -> Self {
+    pub fn new(
+        settings: AppSettings,
+        stats: StorageStats,
+        custom_fonts: Vec<CustomFontEntry>,
+    ) -> Self {
         Self {
             tab: ManagerTab::History,
             query: String::new(),
@@ -84,6 +94,7 @@ impl ManagerState {
             preview_bitmap: None,
             stats,
             settings_draft: settings,
+            custom_fonts,
             new_bundle_id: String::new(),
             new_uti: String::new(),
             pending_clear_scope: None,
@@ -189,6 +200,8 @@ impl ManagerState {
             } else if ui.shortcut_pressed(Shortcut::command('2')) {
                 self.tab = ManagerTab::Storage;
             } else if ui.shortcut_pressed(Shortcut::command('3')) {
+                self.tab = ManagerTab::Settings;
+            } else if ui.shortcut_pressed(Shortcut::command('4')) {
                 self.tab = ManagerTab::Privacy;
             } else if ui.key_pressed(Key::Escape) && self.pending_clear_scope.is_some() {
                 self.pending_clear_scope = None;
@@ -234,10 +247,19 @@ impl ManagerState {
                         ui,
                         p,
                         &mut self.tab,
+                        ManagerTab::Settings,
+                        IconName::Settings,
+                        "设置",
+                        "⌘3",
+                    );
+                    nav_item(
+                        ui,
+                        p,
+                        &mut self.tab,
                         ManagerTab::Privacy,
                         IconName::ShieldCheck,
-                        "隐私与通用",
-                        "⌘3",
+                        "隐私与权限",
+                        "⌘4",
                     );
                     ui.spacer();
 
@@ -273,6 +295,12 @@ impl ManagerState {
                 }
                 ManagerTab::Storage => {
                     let a = self.render_storage_tab(ui, p);
+                    if !matches!(a, ManagerAction::None) {
+                        action = a;
+                    }
+                }
+                ManagerTab::Settings => {
+                    let a = self.render_settings_tab(ui, p);
                     if !matches!(a, ManagerAction::None) {
                         action = a;
                     }
@@ -446,7 +474,9 @@ impl ManagerState {
                                 need_load_more = true;
                             }
                             let active = selected_id == Some(item.id);
-                            let thumb_bmp = if item.kind == ItemKind::Image {
+                            let thumb_bmp = if item.kind == ItemKind::Image
+                                && self.settings_draft.show_image_preview
+                            {
                                 match thumbs.get((item.id, THUMB_MAX_PX)) {
                                     Some(b) => Some(b),
                                     None => {
@@ -556,16 +586,27 @@ impl ManagerState {
                     .children(|ui| match s.kind {
                         ItemKind::Image => {
                             if let (Some(w), Some(h)) = (s.width, s.height) {
-                                ui.text(format!("分辨率 {w} × {h} px"))
-                                    .text_sm()
-                                    .text_color(p.t3);
+                                ui.text(format!("{w} × {h} px")).text_sm().text_color(p.t3);
                             }
-                            if let Some(ref bmp) = self.preview_bitmap {
-                                ui.image(bmp).size(320.0, 320.0);
+                            if self.settings_draft.show_image_preview {
+                                if let Some(ref bmp) = self.preview_bitmap {
+                                    ui.image(bmp).size(320.0, 320.0);
+                                } else {
+                                    ui.text("正在加载预览…").text_sm().text_color(p.t3);
+                                }
                             } else {
-                                ui.text("正在按可视尺寸解码预览…")
-                                    .text_sm()
-                                    .text_color(p.t3);
+                                ui.column()
+                                    .style(
+                                        Style::column()
+                                            .fill()
+                                            .items_center()
+                                            .justify_center()
+                                            .gap(8.0),
+                                    )
+                                    .children(|ui| {
+                                        ui.icon(IconName::EyeOff).size(26.0).text_color(p.t3);
+                                        ui.text("图片预览已关闭").text_sm().text_color(p.t3);
+                                    });
                             }
                         }
                         ItemKind::File => {
@@ -716,27 +757,21 @@ impl ManagerState {
                             .rounded(10.0),
                     )
                     .children(|ui| {
-                        ui.text("采集内容类型").font_medium().text_color(p.t2);
+                        ui.text("采集内容").font_medium().text_color(p.t2);
                         if ui
-                            .switch(&mut self.settings_draft.save_text, "保存文本与链接")
+                            .switch(&mut self.settings_draft.save_text, "文本与链接")
                             .changed()
                         {
                             dirty = true;
                         }
                         if ui
-                            .switch(
-                                &mut self.settings_draft.save_images,
-                                "保存图片与截图（原件落盘，列表仅解码缩略图）",
-                            )
+                            .switch(&mut self.settings_draft.save_images, "图片与截图")
                             .changed()
                         {
                             dirty = true;
                         }
                         if ui
-                            .switch(
-                                &mut self.settings_draft.save_files,
-                                "保存文件引用（绝不复制文件实体）",
-                            )
+                            .switch(&mut self.settings_draft.save_files, "文件引用")
                             .changed()
                         {
                             dirty = true;
@@ -754,9 +789,7 @@ impl ManagerState {
                             .rounded(10.0),
                     )
                     .children(|ui| {
-                        ui.text("容量与过期护栏（仅淘汰非置顶记录）")
-                            .font_medium()
-                            .text_color(p.t2);
+                        ui.text("容量上限").font_medium().text_color(p.t2);
                         ui.row()
                             .style(Style::row().w_fill().items_center().justify_between())
                             .children(|ui| {
@@ -767,10 +800,10 @@ impl ManagerState {
                                         &mut v,
                                         &[
                                             (100.0, "100 条"),
-                                            (300.0, "300 条"),
                                             (500.0, "500 条"),
-                                            (1000.0, "1000 条"),
                                             (2000.0, "2000 条"),
+                                            (10000.0, "10000 条"),
+                                            (100000.0, "10 万条"),
                                         ],
                                     )
                                     .changed()
@@ -811,10 +844,10 @@ impl ManagerState {
                                         &mut mb,
                                         &[
                                             (128, "128 MB"),
-                                            (256, "256 MB"),
                                             (512, "512 MB"),
                                             (1024, "1 GB"),
-                                            (2048, "2 GB"),
+                                            (4096, "4 GB"),
+                                            (10240, "10 GB"),
                                         ],
                                     )
                                     .changed()
@@ -890,29 +923,40 @@ impl ManagerState {
         action
     }
 
-    fn render_privacy_tab(
-        &mut self,
-        ui: &mut Ui<'_>,
-        p: InkPalette,
-        ax_trusted: bool,
-    ) -> ManagerAction {
-        #[allow(unused_mut)]
+    fn render_settings_tab(&mut self, ui: &mut Ui<'_>, p: InkPalette) -> ManagerAction {
         let mut action = ManagerAction::None;
         let mut dirty = false;
+
+        if let Some([path, ..]) = ui.file_dialog_result("upload_custom_font") {
+            action = ManagerAction::ImportFont(path.clone());
+        }
 
         ui.scroll()
             .fill()
             .style(Style::column().fill().p(24.0).gap(16.0).bg(p.s3))
             .children(|ui| {
-                ui.text("隐私与通用").font_semibold().text_color(p.t1);
+                ui.text("设置").font_semibold().text_color(p.t1);
 
-                // General behavior & shortcuts
+                // Appearance & font
                 ui.column()
-                    .style(Style::column().w_fill().p(14.0).gap(10.0).bg(p.s2).rounded(10.0))
+                    .style(
+                        Style::column()
+                            .w_fill()
+                            .p(14.0)
+                            .gap(10.0)
+                            .bg(p.s2)
+                            .rounded(10.0),
+                    )
                     .children(|ui| {
-                        ui.text("通用与快捷键").font_medium().text_color(p.t2);
+                        ui.text("外观与显示").font_medium().text_color(p.t2);
                         ui.row()
-                            .style(Style::row().w_fill().items_center().justify_between().gap(10.0))
+                            .style(
+                                Style::row()
+                                    .w_fill()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(10.0),
+                            )
                             .children(|ui| {
                                 ui.text("面板外观").text_color(p.t1);
                                 let mut style = self.settings_draft.panel_style;
@@ -934,7 +978,13 @@ impl ManagerState {
                                 }
                             });
                         ui.row()
-                            .style(Style::row().w_fill().items_center().justify_between().gap(10.0))
+                            .style(
+                                Style::row()
+                                    .w_fill()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(10.0),
+                            )
                             .children(|ui| {
                                 ui.text("主题颜色").text_color(p.t1);
                                 let mut mode = self.settings_draft.theme_mode;
@@ -948,9 +998,103 @@ impl ManagerState {
                                 }
                             });
                         ui.row()
-                            .style(Style::row().w_fill().items_center().justify_between().gap(10.0))
+                            .style(
+                                Style::row()
+                                    .w_fill()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(10.0),
+                            )
                             .children(|ui| {
-                                ui.text("快选弹窗快捷键").text_color(p.t1);
+                                ui.text("界面字体").text_color(p.t1);
+                                ui.row()
+                                    .style(Style::row().items_center().gap(6.0))
+                                    .children(|ui| {
+                                        let mut font_items: Vec<(String, String)> =
+                                            vec![(String::new(), "系统默认".to_string())];
+                                        for entry in &self.custom_fonts {
+                                            font_items.push((
+                                                entry.file_name.clone(),
+                                                entry.display_name.clone(),
+                                            ));
+                                        }
+                                        let mut selected = self
+                                            .settings_draft
+                                            .custom_font
+                                            .clone()
+                                            .unwrap_or_default();
+                                        if !selected.is_empty()
+                                            && !font_items.iter().any(|(v, _)| v == &selected)
+                                        {
+                                            font_items.push((selected.clone(), selected.clone()));
+                                        }
+                                        let refs: Vec<(String, &str)> = font_items
+                                            .iter()
+                                            .map(|(v, l)| (v.clone(), l.as_str()))
+                                            .collect();
+                                        if ui.select(&mut selected, &refs).changed() {
+                                            self.settings_draft.custom_font =
+                                                (!selected.is_empty()).then_some(selected);
+                                            dirty = true;
+                                        }
+                                        if ui
+                                            .button("上传字体")
+                                            .icon(IconName::Upload)
+                                            .small()
+                                            .clicked()
+                                        {
+                                            ui.show_file_dialog(
+                                                "upload_custom_font",
+                                                FileDialog::open_file()
+                                                    .title("选择字体文件")
+                                                    .filter("字体文件", &["ttf", "otf", "ttc"]),
+                                            );
+                                        }
+                                        if let Some(cur) = self.settings_draft.custom_font.clone() {
+                                            if ui
+                                                .button("")
+                                                .icon(IconName::Trash)
+                                                .icon_only()
+                                                .ghost()
+                                                .small()
+                                                .tooltip("删除当前字体")
+                                                .clicked()
+                                            {
+                                                action = ManagerAction::DeleteFont(cur);
+                                            }
+                                        }
+                                    });
+                            });
+                        if ui
+                            .switch(&mut self.settings_draft.show_image_preview, "显示图片预览")
+                            .changed()
+                        {
+                            dirty = true;
+                        }
+                    });
+
+                // Shortcuts & behavior
+                ui.column()
+                    .style(
+                        Style::column()
+                            .w_fill()
+                            .p(14.0)
+                            .gap(10.0)
+                            .bg(p.s2)
+                            .rounded(10.0),
+                    )
+                    .children(|ui| {
+                        ui.text("快捷键与行为").font_medium().text_color(p.t2);
+                        ui.row()
+                            .style(
+                                Style::row()
+                                    .w_fill()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(10.0),
+                            )
+                            .children(|ui| {
+                                ui.text("快选弹窗").text_color(p.t1);
                                 if shortcut_recorder(
                                     ui,
                                     p,
@@ -963,9 +1107,15 @@ impl ManagerState {
                                 }
                             });
                         ui.row()
-                            .style(Style::row().w_fill().items_center().justify_between().gap(10.0))
+                            .style(
+                                Style::row()
+                                    .w_fill()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(10.0),
+                            )
                             .children(|ui| {
-                                ui.text("管理面板快捷键").text_color(p.t1);
+                                ui.text("管理面板").text_color(p.t1);
                                 if shortcut_recorder(
                                     ui,
                                     p,
@@ -980,31 +1130,69 @@ impl ManagerState {
                         ui.row()
                             .style(Style::row().w_fill().items_center().justify_between())
                             .children(|ui| {
-                                ui.text("菜单栏左键点击").text_color(p.t1);
+                                ui.text("托盘点击").text_color(p.t1);
                                 let mut act = self.settings_draft.tray_click;
-                                if ui.select(
-                                    &mut act,
-                                    &[
-                                        (TrayClickAction::Picker, "打开快选弹窗"),
-                                        (TrayClickAction::Manager, "打开管理面板"),
-                                    ],
-                                ).changed() {
+                                if ui
+                                    .select(
+                                        &mut act,
+                                        &[
+                                            (TrayClickAction::Picker, "打开快选弹窗"),
+                                            (TrayClickAction::Manager, "打开管理面板"),
+                                        ],
+                                    )
+                                    .changed()
+                                {
                                     self.settings_draft.tray_click = act;
                                     dirty = true;
                                 }
                             });
-                        if ui.switch(&mut self.settings_draft.auto_paste, "回车自动粘贴到上一个应用").changed() {
+                        if ui
+                            .switch(&mut self.settings_draft.auto_paste, "回车自动粘贴")
+                            .changed()
+                        {
                             dirty = true;
                         }
-                        if ui.switch(&mut self.settings_draft.prefer_plain_text, "默认以纯文本无格式粘贴").changed() {
+                        if ui
+                            .switch(&mut self.settings_draft.prefer_plain_text, "默认纯文本粘贴")
+                            .changed()
+                        {
                             dirty = true;
                         }
-                        if ui.switch(&mut self.settings_draft.launch_at_login, "登录系统时自动启动").changed() {
+                        if ui
+                            .switch(&mut self.settings_draft.launch_at_login, "登录时自动启动")
+                            .changed()
+                        {
                             dirty = true;
                         }
                     });
+            });
 
-                // Accessibility permission block on macOS; concise privacy guarantee on Windows.
+        if !matches!(action, ManagerAction::None) {
+            return action;
+        }
+        if dirty {
+            return ManagerAction::UpdateSettings(self.settings_draft.clone());
+        }
+        ManagerAction::None
+    }
+
+    fn render_privacy_tab(
+        &mut self,
+        ui: &mut Ui<'_>,
+        p: InkPalette,
+        ax_trusted: bool,
+    ) -> ManagerAction {
+        #[allow(unused_mut)]
+        let mut action = ManagerAction::None;
+        let mut dirty = false;
+
+        ui.scroll()
+            .fill()
+            .style(Style::column().fill().p(24.0).gap(16.0).bg(p.s3))
+            .children(|ui| {
+                ui.text("隐私与权限").font_semibold().text_color(p.t1);
+
+                // Accessibility / auto-paste status
                 ui.column()
                     .style(Style::column().w_fill().p(14.0).gap(8.0).bg(p.s2).rounded(10.0))
                     .children(|ui| {
@@ -1023,9 +1211,9 @@ impl ManagerState {
                                         .size(15.0)
                                         .text_color(if ax_trusted { p.pine } else { p.zhu });
                                         ui.text(if ax_trusted {
-                                            "辅助功能已授权（支持自动粘贴）"
+                                            "辅助功能已授权"
                                         } else {
-                                            "辅助功能未授权（降级为仅复制）"
+                                            "辅助功能未授权"
                                         })
                                         .text_color(p.t1);
                                     });
@@ -1053,9 +1241,9 @@ impl ManagerState {
                                     .size(15.0)
                                     .text_color(if ax_trusted { p.pine } else { p.zhu });
                                     ui.text(if ax_trusted {
-                                        "X11 自动粘贴就绪（无需额外系统权限）"
+                                        "X11 自动粘贴就绪"
                                     } else {
-                                        "Wayland 会话：自动粘贴受系统限制（回车复制，手动 Ctrl+V）"
+                                        "Wayland 仅复制模式"
                                     })
                                     .text_color(p.t1);
                                 });
@@ -1069,22 +1257,16 @@ impl ManagerState {
                                     ui.icon(IconName::ShieldCheck)
                                         .size(15.0)
                                         .text_color(p.pine);
-                                    ui.text("自动粘贴就绪（无需额外系统权限）")
-                                        .text_color(p.t1);
+                                    ui.text("自动粘贴就绪").text_color(p.t1);
                                 });
                         }
-                        ui.text("Cliply 纯本地运行、零联网、零屏幕录制权限。")
-                            .text_sm()
-                            .text_color(p.t3);
                     });
 
                 // Ignored apps
                 ui.column()
                     .style(Style::column().w_fill().p(14.0).gap(8.0).bg(p.s2).rounded(10.0))
                     .children(|ui| {
-                        ui.text("忽略应用（Bundle ID，默认屏蔽密码管理器）")
-                            .font_medium()
-                            .text_color(p.t2);
+                        ui.text("忽略应用").font_medium().text_color(p.t2);
                         ui.row()
                             .style(Style::row().w_fill().gap(8.0))
                             .children(|ui| {
@@ -1130,7 +1312,7 @@ impl ManagerState {
                 ui.column()
                     .style(Style::column().w_fill().p(14.0).gap(8.0).bg(p.s2).rounded(10.0))
                     .children(|ui| {
-                        ui.text("忽略剪贴板类型（UTI，默认屏蔽敏感/瞬态标记）")
+                        ui.text("忽略剪贴板类型")
                             .font_medium()
                             .text_color(p.t2);
                         ui.row()

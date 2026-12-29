@@ -13,6 +13,13 @@ pub const DEFAULT_MAX_ITEMS: usize = 500;
 pub const DEFAULT_RETENTION_DAYS: u32 = 30;
 pub const DEFAULT_MAX_DISK_MB: u64 = 1024;
 pub const DEFAULT_MAX_ITEM_MB: u64 = 20;
+pub const MAX_CUSTOM_FONT_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomFontEntry {
+    pub file_name: String,
+    pub display_name: String,
+}
 
 pub const DEFAULT_IGNORED_BUNDLE_IDS: &[&str] = &[
     "com.apple.Passwords",
@@ -165,6 +172,8 @@ pub struct AppSettings {
     pub tray_click: TrayClickAction,
     pub panel_style: PanelStyle,
     pub theme_mode: ThemeMode,
+    pub show_image_preview: bool,
+    pub custom_font: Option<String>,
     pub launch_at_login: bool,
     pub ignored_bundle_ids: Vec<String>,
     pub ignored_utis: Vec<String>,
@@ -189,6 +198,8 @@ impl Default for AppSettings {
             tray_click: TrayClickAction::Picker,
             panel_style: PanelStyle::Inkstone,
             theme_mode: ThemeMode::System,
+            show_image_preview: true,
+            custom_font: None,
             launch_at_login: false,
             ignored_bundle_ids: DEFAULT_IGNORED_BUNDLE_IDS
                 .iter()
@@ -213,9 +224,9 @@ impl AppSettings {
     }
 
     pub fn sanitize(&mut self) {
-        self.max_items = self.max_items.clamp(20, 10_000);
+        self.max_items = self.max_items.clamp(20, 1_000_000);
         self.retention_days = self.retention_days.clamp(1, 3650);
-        self.max_disk_mb = self.max_disk_mb.clamp(32, 20_480);
+        self.max_disk_mb = self.max_disk_mb.clamp(32, 102_400);
         self.max_item_mb = self.max_item_mb.clamp(1, 200);
         self.poll_interval_ms = self.poll_interval_ms.clamp(100, 2000);
         if self.picker_shortcut.trim().is_empty() {
@@ -223,6 +234,19 @@ impl AppSettings {
         }
         if self.manager_shortcut.trim().is_empty() {
             self.manager_shortcut = "mod-alt-v".to_string();
+        }
+        if let Some(ref f) = self.custom_font {
+            let trimmed = f.trim();
+            if trimmed.is_empty()
+                || trimmed.contains('/')
+                || trimmed.contains('\\')
+                || trimmed == "."
+                || trimmed == ".."
+            {
+                self.custom_font = None;
+            } else if trimmed.len() != f.len() {
+                self.custom_font = Some(trimmed.to_string());
+            }
         }
         self.ignored_bundle_ids.sort();
         self.ignored_bundle_ids.dedup();
@@ -606,18 +630,26 @@ mod tests {
         let legacy: AppSettings = serde_json::from_str(r#"{"max_items": 250}"#).unwrap();
         assert_eq!(legacy.panel_style, PanelStyle::Inkstone);
         assert_eq!(legacy.theme_mode, ThemeMode::System);
+        assert!(legacy.show_image_preview);
+        assert_eq!(legacy.custom_font, None);
         assert_eq!(legacy.max_items, 250);
 
         let glass = AppSettings {
             panel_style: PanelStyle::LiquidGlass,
             theme_mode: ThemeMode::Light,
+            show_image_preview: false,
+            custom_font: Some("LXGWWenKai.ttf".to_string()),
             ..Default::default()
         };
         let raw = serde_json::to_string(&glass).unwrap();
         assert!(raw.contains(r#""panel_style":"liquid_glass""#));
         assert!(raw.contains(r#""theme_mode":"light""#));
+        assert!(raw.contains(r#""show_image_preview":false"#));
+        assert!(raw.contains(r#""custom_font":"LXGWWenKai.ttf""#));
         let restored: AppSettings = serde_json::from_str(&raw).unwrap();
         assert_eq!(restored.panel_style, PanelStyle::LiquidGlass);
         assert_eq!(restored.theme_mode, ThemeMode::Light);
+        assert!(!restored.show_image_preview);
+        assert_eq!(restored.custom_font.as_deref(), Some("LXGWWenKai.ttf"));
     }
 }

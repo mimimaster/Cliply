@@ -33,7 +33,7 @@ pub enum PickerAction {
         id: i64,
     },
     ClearUnpinned,
-    OpenManager,
+    OpenSettings,
     RequestPreview {
         id: i64,
     },
@@ -74,6 +74,7 @@ pub struct PickerViewContext<'a> {
     pub ignore_next: bool,
     pub auto_paste: bool,
     pub prefer_plain: bool,
+    pub show_image_preview: bool,
     pub ax_trusted: bool,
     pub panel_style: PanelStyle,
     pub theme_mode: ThemeMode,
@@ -108,13 +109,15 @@ impl PickerState {
         self.items.get(self.selected_index).map(|i| i.id)
     }
 
-    fn sync_filter_preview(&mut self) {
-        if self.filter == FilterKind::Image {
+    fn sync_filter_preview(&mut self, show_image_preview: bool) {
+        if self.filter == FilterKind::Image && show_image_preview {
             if !self.show_preview {
                 self.show_preview = true;
                 self.preview_auto_opened = true;
             }
-        } else if self.preview_auto_opened {
+        } else if self.preview_auto_opened
+            || (!show_image_preview && self.filter == FilterKind::Image)
+        {
             self.show_preview = false;
             self.preview_auto_opened = false;
             self.preview_bitmap = None;
@@ -164,6 +167,7 @@ impl PickerState {
             ignore_next,
             auto_paste,
             prefer_plain,
+            show_image_preview,
             ax_trusted,
             panel_style,
             theme_mode,
@@ -221,7 +225,7 @@ impl PickerState {
             let is_alt_delete = has_sc(Shortcut::new(Key::Delete).alt());
 
             if has_sc(Shortcut::command(',')) {
-                action = PickerAction::OpenManager;
+                action = PickerAction::OpenSettings;
             } else if has_sc(Shortcut::command('m')) {
                 action = PickerAction::ToggleAutoPaste;
             } else if has_sc(Shortcut::command('t')) {
@@ -237,7 +241,7 @@ impl PickerState {
                 self.filter = FILTERS[(idx + FILTERS.len() - 1) % FILTERS.len()];
                 self.selected_index = 0;
                 self.scroll_pending = true;
-                self.sync_filter_preview();
+                self.sync_filter_preview(show_image_preview);
                 action = PickerAction::QueryChanged;
             } else if is_cmd_right || is_ctrl_tab {
                 let _ = ui.take_key(Key::Right);
@@ -246,7 +250,7 @@ impl PickerState {
                 self.filter = FILTERS[(idx + 1) % FILTERS.len()];
                 self.selected_index = 0;
                 self.scroll_pending = true;
-                self.sync_filter_preview();
+                self.sync_filter_preview(show_image_preview);
                 action = PickerAction::QueryChanged;
             } else if ui.take_key(Key::Escape) {
                 if self.show_preview {
@@ -262,8 +266,10 @@ impl PickerState {
                     self.selected_index = (self.selected_index + 1).min(self.items.len() - 1);
                     self.scroll_pending = true;
                     if self.show_preview {
-                        if let Some(id) = self.selected_id() {
-                            action = PickerAction::RequestPreview { id };
+                        if let Some(item) = self.items.get(self.selected_index) {
+                            if show_image_preview || item.kind != ItemKind::Image {
+                                action = PickerAction::RequestPreview { id: item.id };
+                            }
                         }
                     }
                 }
@@ -272,8 +278,10 @@ impl PickerState {
                     self.selected_index = self.selected_index.saturating_sub(1);
                     self.scroll_pending = true;
                     if self.show_preview {
-                        if let Some(id) = self.selected_id() {
-                            action = PickerAction::RequestPreview { id };
+                        if let Some(item) = self.items.get(self.selected_index) {
+                            if show_image_preview || item.kind != ItemKind::Image {
+                                action = PickerAction::RequestPreview { id: item.id };
+                            }
                         }
                     }
                 }
@@ -282,15 +290,23 @@ impl PickerState {
                 || (self.query.is_empty() && ui.take_key(Key::Space))
             {
                 let _ = ui.take_key(Key::Space);
-                self.show_preview = !self.show_preview;
-                self.preview_auto_opened = false;
-                if self.show_preview {
-                    if let Some(id) = self.selected_id() {
-                        action = PickerAction::RequestPreview { id };
-                    }
+                let selected_is_image = self
+                    .items
+                    .get(self.selected_index)
+                    .is_some_and(|i| i.kind == ItemKind::Image);
+                if !self.show_preview && selected_is_image && !show_image_preview {
+                    // Image preview disabled in settings.
                 } else {
-                    self.preview_bitmap = None;
-                    self.preview_detail = None;
+                    self.show_preview = !self.show_preview;
+                    self.preview_auto_opened = false;
+                    if self.show_preview {
+                        if let Some(id) = self.selected_id() {
+                            action = PickerAction::RequestPreview { id };
+                        }
+                    } else {
+                        self.preview_bitmap = None;
+                        self.preview_detail = None;
+                    }
                 }
             } else if self.query.is_empty()
                 && (is_alt_backspace || is_alt_delete || is_cmd_backspace || is_cmd_delete)
@@ -400,10 +416,10 @@ impl PickerState {
                             .icon_only()
                             .ghost()
                             .small()
-                            .tooltip("打开管理面板 (⌘,)")
+                            .tooltip("打开设置 (⌘,)")
                             .clicked()
                         {
-                            action = PickerAction::OpenManager;
+                            action = PickerAction::OpenSettings;
                         }
                         resp.focused()
                     });
@@ -426,7 +442,7 @@ impl PickerState {
                         if filter_bar(ui, &mut self.filter) {
                             self.selected_index = 0;
                             self.scroll_pending = true;
-                            self.sync_filter_preview();
+                            self.sync_filter_preview(show_image_preview);
                             action = PickerAction::QueryChanged;
                         }
                         if paused {
@@ -509,7 +525,7 @@ impl PickerState {
                                 need_load_more = true;
                             }
                             let is_selected = row == selected_index;
-                            let thumb_bmp = if item.kind == ItemKind::Image {
+                            let thumb_bmp = if item.kind == ItemKind::Image && show_image_preview {
                                 let key = (item.id, THUMB_MAX_PX);
                                 match thumbs.get(key) {
                                     Some(bmp) => Some(bmp),
@@ -563,61 +579,67 @@ impl PickerState {
                 // 4. Optional lightweight preview drawer (flat s3 tone, zero borders)
                 if self.show_preview {
                     if let Some(item) = self.items.get(self.selected_index) {
-                        let drawer_max_h = if item.kind == ItemKind::Image {
-                            194.0
-                        } else {
-                            168.0
-                        };
-                        ui.column()
-                            .style(
-                                Style::column()
-                                    .w_fill()
-                                    .max_h(drawer_max_h)
-                                    .p(10.0)
-                                    .gap(6.0)
-                                    .bg(p.s3),
-                            )
-                            .children(|ui| {
-                                ui.row()
-                                    .style(Style::row().w_fill().items_center().justify_between())
-                                    .children(|ui| {
-                                        ui.text(item.kind.label_zh())
-                                            .text_sm()
-                                            .font_medium()
-                                            .text_color(p.zhu);
-                                        ui.text(format_bytes(item.byte_size))
-                                            .text_sm()
-                                            .text_color(p.t3);
-                                    });
-                                match item.kind {
-                                    ItemKind::Image => {
-                                        if let Some(ref bmp) = self.preview_bitmap {
-                                            ui.image(bmp).size(356.0, 148.0);
-                                        } else {
-                                            ui.text("正在加载预览…").text_sm().text_color(p.t3);
+                        if !(item.kind == ItemKind::Image && !show_image_preview) {
+                            let drawer_max_h = if item.kind == ItemKind::Image {
+                                194.0
+                            } else {
+                                168.0
+                            };
+                            ui.column()
+                                .style(
+                                    Style::column()
+                                        .w_fill()
+                                        .max_h(drawer_max_h)
+                                        .p(10.0)
+                                        .gap(6.0)
+                                        .bg(p.s3),
+                                )
+                                .children(|ui| {
+                                    ui.row()
+                                        .style(
+                                            Style::row().w_fill().items_center().justify_between(),
+                                        )
+                                        .children(|ui| {
+                                            ui.text(item.kind.label_zh())
+                                                .text_sm()
+                                                .font_medium()
+                                                .text_color(p.zhu);
+                                            ui.text(format_bytes(item.byte_size))
+                                                .text_sm()
+                                                .text_color(p.t3);
+                                        });
+                                    match item.kind {
+                                        ItemKind::Image => {
+                                            if let Some(ref bmp) = self.preview_bitmap {
+                                                ui.image(bmp).size(356.0, 148.0);
+                                            } else {
+                                                ui.text("正在加载预览…").text_sm().text_color(p.t3);
+                                            }
                                         }
-                                    }
-                                    ItemKind::File => {
-                                        if let Some(ref detail) = self.preview_detail {
-                                            ui.scroll().h(112.0).children(|ui| {
-                                                for fp in &detail.file_paths {
-                                                    ui.text(fp.as_str()).text_sm().text_color(p.t2);
-                                                }
+                                        ItemKind::File => {
+                                            if let Some(ref detail) = self.preview_detail {
+                                                ui.scroll().h(112.0).children(|ui| {
+                                                    for fp in &detail.file_paths {
+                                                        ui.text(fp.as_str())
+                                                            .text_sm()
+                                                            .text_color(p.t2);
+                                                    }
+                                                });
+                                            }
+                                        }
+                                        ItemKind::Text | ItemKind::Link => {
+                                            let preview_text = self
+                                                .preview_detail
+                                                .as_ref()
+                                                .and_then(|d| d.text.as_deref())
+                                                .unwrap_or(item.title.as_str());
+                                            ui.scroll().h(116.0).children(|ui| {
+                                                ui.text(preview_text).text_sm().text_color(p.t1);
                                             });
                                         }
                                     }
-                                    ItemKind::Text | ItemKind::Link => {
-                                        let preview_text = self
-                                            .preview_detail
-                                            .as_ref()
-                                            .and_then(|d| d.text.as_deref())
-                                            .unwrap_or(item.title.as_str());
-                                        ui.scroll().h(116.0).children(|ui| {
-                                            ui.text(preview_text).text_sm().text_color(p.t1);
-                                        });
-                                    }
-                                }
-                            });
+                                });
+                        }
                     }
                 }
 

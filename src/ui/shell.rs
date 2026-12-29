@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cpui::raw_window_handle::HasWindowHandle;
-use cpui::{App, AppControl, Bitmap, Options, Shortcut, Ui, Waker, Window};
+use cpui::{App, AppControl, Bitmap, FontSet, FontSpec, Options, Shortcut, Ui, Waker, Window};
 use cpui_desktop::{Event as HotkeyEvent, GlobalShortcuts};
 
 use crate::contracts::{
@@ -282,7 +282,9 @@ pub struct CliplyApp {
     media_worker: Option<MediaWorker>,
     pending_open_picker: bool,
     pending_open_manager: bool,
+    pending_open_manager_tab: Option<ManagerTab>,
     pending_reopen_manager_tab: Option<ManagerTab>,
+    pending_relaunch_to_settings: bool,
     quota_warning: Option<String>,
     tx: Sender<BgEvent>,
     rx: Receiver<BgEvent>,
@@ -316,7 +318,9 @@ impl CliplyApp {
             media_worker: None,
             pending_open_picker: false,
             pending_open_manager: false,
+            pending_open_manager_tab: None,
             pending_reopen_manager_tab: None,
+            pending_relaunch_to_settings: false,
             quota_warning: None,
             tx,
             rx,
@@ -351,12 +355,16 @@ impl CliplyApp {
             .stack_size(256 * 1024)
             .spawn(move || {
                 let mut last_seen = platform::current_change_count();
+                // Adaptive burst polling: stay at idle interval (0.0% CPU) when quiet, and drop
+                // to 25ms for 1.5s right after any clipboard change to catch rapid scripted bursts.
+                let mut burst_until: Option<Instant> = None;
+                let mut had_large_in_burst = false;
                 while running.load(Ordering::Relaxed) {
                     let settings = shared_settings
                         .lock()
                         .map(|s| s.clone())
                         .unwrap_or_default();
-                    let interval =
+                    let idle_interval =
                         Duration::from_millis(settings.poll_interval_ms.clamp(100, 2000));
                     let epoch = store.policy_epoch();
                     let mut ignore_flag = ignore_next.load(Ordering::Acquire);
@@ -370,18 +378,35 @@ impl CliplyApp {
                     ) {
                         PollOutcome::Unchanged => {}
                         PollOutcome::Rejected(reason) => {
+                            burst_until = Some(Instant::now() + Duration::from_millis(1500));
                             if prev_ignore && !ignore_flag {
                                 ignore_next.store(false, Ordering::Release);
                                 let _ = tx.send(BgEvent::MenuDirty);
                                 waker.wake();
                             }
                             if reason == IngestRejectReason::TooLarge {
+                                had_large_in_burst = true;
+                                platform::release_memory_pressure();
                                 let _ =
                                     tx.send(BgEvent::QuotaWarning(reason.message_zh().to_string()));
                                 waker.wake();
                             }
                         }
                         PollOutcome::Captured(snapshot) => {
+                            burst_until = Some(Instant::now() + Duration::from_millis(1500));
+                            let is_large_payload = match &snapshot.payload {
+                                crate::contracts::CapturePayload::Image { .. } => true,
+                                crate::contracts::CapturePayload::Text { plain, rtf, html } => {
+                                    plain.len()
+                                        + rtf.as_ref().map_or(0, Vec::len)
+                                        + html.as_ref().map_or(0, Vec::len)
+                                        >= 256 * 1024
+                                }
+                                crate::contracts::CapturePayload::Files { .. } => false,
+                            };
+                            if is_large_payload {
+                                had_large_in_burst = true;
+                            }
                             if prev_ignore && !ignore_flag {
                                 ignore_next.store(false, Ordering::Release);
                                 let _ = tx.send(BgEvent::MenuDirty);
@@ -391,12 +416,19 @@ impl CliplyApp {
                                     IngestOutcome::Inserted { .. }
                                     | IngestOutcome::Deduplicated { .. },
                                 ) => {
+                                    if is_large_payload {
+                                        store.shrink_memory();
+                                        platform::release_memory_pressure();
+                                    }
                                     let _ = tx.send(BgEvent::RevisionChanged);
                                     waker.wake();
                                 }
                                 Ok(IngestOutcome::Rejected {
                                     reason: IngestRejectReason::QuotaBlockedByPinned,
                                 }) => {
+                                    if is_large_payload {
+                                        platform::release_memory_pressure();
+                                    }
                                     let _ = tx.send(BgEvent::QuotaWarning(
                                         IngestRejectReason::QuotaBlockedByPinned
                                             .message_zh()
@@ -404,15 +436,35 @@ impl CliplyApp {
                                     ));
                                     waker.wake();
                                 }
-                                Ok(IngestOutcome::Rejected { .. }) => {}
+                                Ok(IngestOutcome::Rejected { .. }) => {
+                                    if is_large_payload {
+                                        platform::release_memory_pressure();
+                                    }
+                                }
                                 Err(err) => {
+                                    if is_large_payload {
+                                        platform::release_memory_pressure();
+                                    }
                                     eprintln!("[cliply] ingest failed: {err}");
                                 }
                             }
                         }
                     }
 
-                    thread::sleep(interval);
+                    let sleep_for = match burst_until {
+                        Some(deadline) if Instant::now() < deadline => {
+                            Duration::from_millis(25).min(idle_interval)
+                        }
+                        _ => {
+                            if burst_until.take().is_some() && had_large_in_burst {
+                                had_large_in_burst = false;
+                                store.shrink_memory();
+                                platform::release_memory_pressure();
+                            }
+                            idle_interval
+                        }
+                    };
+                    thread::sleep(sleep_for);
                 }
             });
     }
@@ -682,7 +734,8 @@ impl CliplyApp {
             return;
         }
         let stats = self.store.stats().unwrap_or_default();
-        self.manager = Some(ManagerState::new(settings, stats));
+        let custom_fonts = self.store.list_custom_fonts();
+        self.manager = Some(ManagerState::new(settings, stats, custom_fonts));
         self.refresh_manager();
         app.open_window(
             manager_window(),
@@ -729,6 +782,9 @@ impl CliplyApp {
     }
 
     fn schedule_thumb_decodes(&mut self, item_ids: Vec<i64>) {
+        if !self.store.settings().show_image_preview {
+            return;
+        }
         let generation = self.thumbs.generation();
         let to_enqueue: Vec<i64> = item_ids
             .into_iter()
@@ -783,7 +839,7 @@ impl CliplyApp {
             m.preview_bitmap = None;
             m.detail = Some(detail.clone());
         }
-        if is_img {
+        if is_img && self.store.settings().show_image_preview {
             self.schedule_preview_decode(&detail, true);
         }
     }
@@ -801,7 +857,7 @@ impl CliplyApp {
             p.preview_bitmap = None;
             p.preview_detail = Some(detail.clone());
         }
-        if is_img {
+        if is_img && self.store.settings().show_image_preview {
             self.schedule_preview_decode(&detail, false);
         }
     }
@@ -880,7 +936,7 @@ impl CliplyApp {
         res
     }
 
-    fn apply_settings(&mut self, mut next: AppSettings) -> (bool, bool) {
+    fn apply_settings(&mut self, mut next: AppSettings) -> (bool, bool, bool) {
         let prev = self.store.settings();
         next.sanitize();
         let mut warning: Option<String> = None;
@@ -910,11 +966,21 @@ impl CliplyApp {
             Ok(saved) => {
                 let style_changed = saved.panel_style != prev.panel_style;
                 let theme_changed = saved.theme_mode != prev.theme_mode;
+                let font_changed = saved.custom_font != prev.custom_font;
+                let preview_disabled = prev.show_image_preview && !saved.show_image_preview;
+                let preview_enabled = !prev.show_image_preview && saved.show_image_preview;
                 if let Ok(mut guard) = self.shared_settings.lock() {
                     *guard = saved.clone();
                 }
                 if let Some(tray) = self.tray.as_ref() {
                     tray.update_menu(saved.paused, self.ignore_next_once.load(Ordering::Acquire));
+                }
+                if preview_disabled {
+                    self.invalidate_media_state(false);
+                } else if preview_enabled {
+                    if let Some(sel_id) = self.manager.as_ref().and_then(|m| m.selected_id) {
+                        self.load_manager_detail(sel_id);
+                    }
                 }
                 if let Some(m) = self.manager.as_mut() {
                     m.settings_draft = saved.clone();
@@ -926,11 +992,13 @@ impl CliplyApp {
                         warn
                     } else if style_changed || theme_changed {
                         "已切换界面外观".to_string()
+                    } else if font_changed {
+                        "正在应用字体…".to_string()
                     } else {
                         "设置已保存".to_string()
                     });
                 }
-                (style_changed, theme_changed)
+                (style_changed, theme_changed, font_changed)
             }
             Err(err) => {
                 eprintln!("[cliply] save settings failed: {err}");
@@ -938,7 +1006,34 @@ impl CliplyApp {
                     m.settings_draft = prev;
                     m.toast_message = Some(format!("保存设置失败：{err}"));
                 }
-                (false, false)
+                (false, false, false)
+            }
+        }
+    }
+
+    fn relaunch_for_font_change(&mut self, app: &mut AppControl<'_>) {
+        let Ok(exe) = std::env::current_exe() else {
+            if let Some(m) = self.manager.as_mut() {
+                m.toast_message = Some("字体已保存，重启后生效".to_string());
+            }
+            return;
+        };
+        self.running.store(false, Ordering::Release);
+        if let Some(worker) = self.media_worker.as_ref() {
+            worker.stop();
+        }
+        self.tray = None;
+        self.shortcuts = None;
+        if std::process::Command::new(exe)
+            .arg("--settings")
+            .spawn()
+            .is_ok()
+        {
+            app.quit();
+        } else {
+            self.running.store(true, Ordering::Release);
+            if let Some(m) = self.manager.as_mut() {
+                m.toast_message = Some("字体已保存，重启后生效".to_string());
             }
         }
     }
@@ -1109,6 +1204,12 @@ impl App for CliplyApp {
             self.refresh_manager();
         }
 
+        if self.pending_relaunch_to_settings {
+            self.pending_relaunch_to_settings = false;
+            self.relaunch_for_font_change(app);
+            return;
+        }
+
         if self.pending_reopen_manager_tab.is_some() {
             if self.manager.is_some() {
                 // Phase 1: close old window first (`cpui` applies `open` before `close` in one turn).
@@ -1126,7 +1227,11 @@ impl App for CliplyApp {
 
         if self.pending_open_manager {
             self.pending_open_manager = false;
+            let desired_tab = self.pending_open_manager_tab.take();
             self.open_manager(app);
+            if let (Some(tab), Some(m)) = (desired_tab, self.manager.as_mut()) {
+                m.tab = tab;
+            }
         }
         if self.pending_open_picker {
             self.pending_open_picker = false;
@@ -1142,6 +1247,7 @@ impl App for CliplyApp {
             let paused = settings.paused;
             let auto_paste = settings.auto_paste;
             let prefer_plain = settings.prefer_plain_text;
+            let show_image_preview = settings.show_image_preview;
             let panel_style = settings.panel_style;
             let theme_mode = settings.theme_mode;
             let ignore_next = self.ignore_next_once.load(Ordering::Acquire);
@@ -1157,6 +1263,7 @@ impl App for CliplyApp {
                         ignore_next,
                         auto_paste,
                         prefer_plain,
+                        show_image_preview,
                         ax_trusted,
                         panel_style,
                         theme_mode,
@@ -1236,8 +1343,9 @@ impl App for CliplyApp {
                         });
                     }
                 }
-                PickerAction::OpenManager => {
+                PickerAction::OpenSettings => {
                     self.pending_open_manager = true;
+                    self.pending_open_manager_tab = Some(ManagerTab::Settings);
                     self.close_picker(None);
                     ui.close_window();
                 }
@@ -1361,8 +1469,13 @@ impl App for CliplyApp {
                     let _ = platform::open_path(self.store.data_dir());
                 }
                 ManagerAction::UpdateSettings(next) => {
-                    let (style_changed, theme_changed) = self.apply_settings(next);
-                    if style_changed {
+                    let (style_changed, theme_changed, font_changed) = self.apply_settings(next);
+                    if font_changed {
+                        self.pending_relaunch_to_settings = true;
+                        if let Some(w) = self.waker.as_ref() {
+                            w.wake();
+                        }
+                    } else if style_changed {
                         if let Some(tab) = self.manager.as_ref().map(|m| m.tab) {
                             self.pending_reopen_manager_tab = Some(tab);
                         }
@@ -1378,6 +1491,60 @@ impl App for CliplyApp {
                         ui.set_themes(light, dark);
                         if let Ok(handle) = ui.window_handle() {
                             platform::set_window_appearance(handle.as_raw(), saved.theme_mode);
+                        }
+                    }
+                }
+                ManagerAction::ImportFont(path) => match self.store.import_custom_font(&path) {
+                    Ok(entry) => {
+                        let mut next = self.store.settings();
+                        next.custom_font = Some(entry.file_name);
+                        if let Some(m) = self.manager.as_mut() {
+                            m.custom_fonts = self.store.list_custom_fonts();
+                        }
+                        let (_, _, font_changed) = self.apply_settings(next);
+                        if font_changed {
+                            self.pending_relaunch_to_settings = true;
+                            if let Some(w) = self.waker.as_ref() {
+                                w.wake();
+                            }
+                        } else if let Some(m) = self.manager.as_mut() {
+                            m.toast_message = Some(format!("已导入字体：{}", entry.display_name));
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(m) = self.manager.as_mut() {
+                            m.toast_message = Some(err);
+                        }
+                    }
+                },
+                ManagerAction::DeleteFont(file_name) => {
+                    match self.store.delete_custom_font(&file_name) {
+                        Ok(()) => {
+                            let mut next = self.store.settings();
+                            let was_active =
+                                next.custom_font.as_deref() == Some(file_name.as_str());
+                            if was_active {
+                                next.custom_font = None;
+                            }
+                            if let Some(m) = self.manager.as_mut() {
+                                m.custom_fonts = self.store.list_custom_fonts();
+                            }
+                            if was_active {
+                                let (_, _, font_changed) = self.apply_settings(next);
+                                if font_changed {
+                                    self.pending_relaunch_to_settings = true;
+                                    if let Some(w) = self.waker.as_ref() {
+                                        w.wake();
+                                    }
+                                }
+                            } else if let Some(m) = self.manager.as_mut() {
+                                m.toast_message = Some("已删除字体".to_string());
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(m) = self.manager.as_mut() {
+                                m.toast_message = Some(err);
+                            }
                         }
                     }
                 }
@@ -1417,12 +1584,25 @@ pub fn run_app() -> Result<(), cpui::Error> {
     };
     let s = store.settings();
     let (light, dark) = themes_for_appearance(s.panel_style, s.theme_mode);
-    let options = Options::new("Cliply").app_id(APP_ID).themes(light, dark);
+    let mut options = Options::new("Cliply").app_id(APP_ID).themes(light, dark);
+    if let Some(font_path) = s
+        .custom_font
+        .as_deref()
+        .and_then(|f| store.custom_font_path(f))
+    {
+        let mut font_set = FontSet::default();
+        font_set.ui = vec![FontSpec::Path(font_path)];
+        options = options.fonts(font_set);
+    }
     let mut app = CliplyApp::new(store);
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "--picker" => app.pending_open_picker = true,
             "--manager" => app.pending_open_manager = true,
+            "--settings" => {
+                app.pending_open_manager = true;
+                app.pending_open_manager_tab = Some(ManagerTab::Settings);
+            }
             _ => {}
         }
     }

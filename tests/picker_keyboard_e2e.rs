@@ -29,6 +29,7 @@ fn sample_item(id: i64, kind: ItemKind, title: &str) -> ItemSummary {
 struct PickerHarness {
     picker: PickerState,
     thumbs: BoundedBitmapCache,
+    show_image_preview: bool,
     actions: Vec<PickerAction>,
 }
 
@@ -42,6 +43,7 @@ impl App for PickerHarness {
                 ignore_next: false,
                 auto_paste: true,
                 prefer_plain: false,
+                show_image_preview: self.show_image_preview,
                 ax_trusted: true,
                 panel_style: PanelStyle::Inkstone,
                 theme_mode: ThemeMode::System,
@@ -71,6 +73,7 @@ fn picker_arrows_enter_filter_and_space_work_while_search_input_autofocused() {
     let mut app = PickerHarness {
         picker,
         thumbs: BoundedBitmapCache::default(),
+        show_image_preview: true,
         actions: Vec::new(),
     };
 
@@ -191,4 +194,63 @@ fn picker_arrows_enter_filter_and_space_work_while_search_input_autofocused() {
     app.picker.apply_page(Vec::new(), 0, 2);
     assert!(app.picker.preview_bitmap.is_none());
     assert!(app.picker.preview_detail.is_none());
+}
+
+#[test]
+fn picker_respects_disabled_image_preview() {
+    let mut target = Offscreen::new(PICKER_WIDTH as f32, PICKER_HEIGHT as f32, 1.0).unwrap();
+    let mut ctx = Context::new(Theme::dark());
+    let mut picker = PickerState::new();
+    picker.apply_page(
+        vec![
+            sample_item(10, ItemKind::Image, "图片 1280×800 A"),
+            sample_item(30, ItemKind::Text, "一段普通文本"),
+        ],
+        2,
+        1,
+    );
+    let mut app = PickerHarness {
+        picker,
+        thumbs: BoundedBitmapCache::default(),
+        show_image_preview: false,
+        actions: Vec::new(),
+    };
+
+    // Frame 1: disabled image preview must not request thumbnails.
+    ctx.frame(&mut target, &mut app);
+    assert!(
+        !app.actions
+            .iter()
+            .any(|a| matches!(a, PickerAction::RequestThumbs(_))),
+        "Thumbnail decodes must be skipped when image preview is disabled"
+    );
+
+    // Space on selected image row must not open image preview.
+    app.actions.clear();
+    ctx.input.push_key(Key::Space);
+    ctx.frame(&mut target, &mut app);
+    assert!(!app.picker.show_preview);
+    assert!(!app
+        .actions
+        .iter()
+        .any(|a| matches!(a, PickerAction::RequestPreview { .. })));
+
+    // Switching to FilterKind::Image must not auto-open preview when disabled.
+    app.picker.filter = FilterKind::Text;
+    ctx.input.push_shortcut(Shortcut::command(Key::Right));
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(app.picker.filter, FilterKind::Image);
+    assert!(!app.picker.show_preview);
+
+    // Space on a text item must still open text preview.
+    app.picker.filter = FilterKind::All;
+    app.picker.selected_index = 1;
+    app.actions.clear();
+    ctx.input.push_key(Key::Space);
+    ctx.frame(&mut target, &mut app);
+    assert!(app.picker.show_preview);
+    assert!(app
+        .actions
+        .iter()
+        .any(|a| matches!(a, PickerAction::RequestPreview { id: 30 })));
 }

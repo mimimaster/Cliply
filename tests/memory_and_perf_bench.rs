@@ -236,3 +236,226 @@ fn v1_synthetic_200_images_and_1000_texts_perf_and_memory() {
     assert!(q_p95 <= 30.0, "query p95 exceeded 30 ms: {q_p95:.2} ms");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+#[ignore]
+fn v013_stress_large_text_100mb_images_and_100k_items() {
+    // 1. 19.5 MiB single-line + 1/5/15 MiB multi-line text -> verify zero FTS5 bloat
+    let dir = temp_dir("v013_stress");
+    let store = ClipboardStore::open(&dir).expect("open store");
+    store
+        .update_settings(AppSettings {
+            max_items: 100_000,
+            max_disk_mb: 2048,
+            max_item_mb: 20,
+            retention_days: 365,
+            ..Default::default()
+        })
+        .unwrap();
+    let epoch = store.policy_epoch();
+
+    let fp_start = process_footprint_bytes().unwrap_or(0);
+    for (idx, target_len) in [1_000_000usize, 5_000_000, 15_000_000, 19_500_000]
+        .into_iter()
+        .enumerate()
+    {
+        let mut s = String::with_capacity(target_len);
+        s.push_str(&format!("CLIPLY_STRESS_{idx}_HEAD "));
+        let chunk = if idx == 3 {
+            "single_line_no_newline_0123456789abcdef_"
+        } else {
+            "multi_line_payload_cliply_0123456789abcdef\n"
+        };
+        while s.len() + chunk.len() < target_len {
+            s.push_str(chunk);
+        }
+        let snap = CaptureSnapshot {
+            change_count: idx as i64 + 1,
+            observed_at_ms: now_ms(),
+            source: SourceApp {
+                bundle_id: Some("com.apple.Terminal".to_string()),
+                name: Some("Terminal".to_string()),
+            },
+            payload: CapturePayload::Text {
+                plain: s,
+                rtf: None,
+                html: None,
+            },
+            policy_epoch: epoch,
+        };
+        assert!(matches!(
+            store.ingest(snap, epoch).unwrap(),
+            IngestOutcome::Inserted { .. }
+        ));
+        store.shrink_memory();
+        cliply::platform::release_memory_pressure();
+    }
+    let stats_text = store.stats().unwrap();
+    let fp_after_texts = process_footprint_bytes().unwrap_or(0);
+    println!(
+        "LARGE_TEXTS(40.5MB) db={:.2}MiB blobs={:.2}MiB total={:.2}MiB fp={:.2}MiB",
+        stats_text.db_bytes as f64 / 1_048_576.0,
+        stats_text.blobs_bytes as f64 / 1_048_576.0,
+        stats_text.total_disk_bytes() as f64 / 1_048_576.0,
+        fp_after_texts as f64 / 1_048_576.0
+    );
+    assert!(
+        stats_text.db_bytes < 10 * 1024 * 1024,
+        "40.5MB texts bloated DB to {:.2} MiB",
+        stats_text.db_bytes as f64 / 1_048_576.0
+    );
+
+    // 2. 22 unique large images (~100 MB raw RGBA / high-entropy PNG) -> check steady-state footprint
+    let mut total_png_bytes = 0usize;
+    for i in 0..22u32 {
+        let (w, h) = if i < 10 { (1920, 1080) } else { (2560, 1440) };
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        let mut state: u32 = 0x9e37_79b9u32.wrapping_mul(i + 1);
+        for px in rgba.as_chunks_mut::<4>().0 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            px[0] = (state >> 24) as u8;
+            px[1] = (state >> 16) as u8;
+            px[2] = (state >> 8) as u8;
+            px[3] = 255;
+        }
+        let png = cliply::media::encode_rgba_png(w, h, &rgba).unwrap();
+        drop(rgba);
+        total_png_bytes += png.len();
+        let thumb_png = cliply::platform::make_thumbnail_png(&png, THUMB_MAX_PX)
+            .ok()
+            .map(|(t, _, _)| t);
+        let snap = CaptureSnapshot {
+            change_count: 100 + i as i64,
+            observed_at_ms: now_ms(),
+            source: SourceApp {
+                bundle_id: Some("com.apple.Preview".to_string()),
+                name: Some("Preview".to_string()),
+            },
+            payload: CapturePayload::Image {
+                png,
+                width: w,
+                height: h,
+                thumb_png,
+            },
+            policy_epoch: epoch,
+        };
+        let _ = store.ingest(snap, epoch).unwrap();
+        store.shrink_memory();
+        cliply::platform::release_memory_pressure();
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    let fp_after_100mb_imgs = process_footprint_bytes().unwrap_or(0);
+    println!(
+        "LARGE_IMAGES(22 imgs, {:.2}MiB PNG) fp_start={:.2}MiB fp_steady={:.2}MiB",
+        total_png_bytes as f64 / 1_048_576.0,
+        fp_start as f64 / 1_048_576.0,
+        fp_after_100mb_imgs as f64 / 1_048_576.0
+    );
+
+    // 3. Seed 100,000 rows directly & test O(1) ingest + FTS5 query latency
+    let dir_100k = temp_dir("v013_100k");
+    {
+        let store_100k = ClipboardStore::open(&dir_100k).unwrap();
+        store_100k
+            .update_settings(AppSettings {
+                max_items: 100_000,
+                max_disk_mb: 4096,
+                retention_days: 365,
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(dir_100k.join("cliply.db")).unwrap();
+        conn.execute_batch("PRAGMA synchronous=OFF; BEGIN;")
+            .unwrap();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "INSERT INTO items (
+                        kind, content_hash, title, subtitle, plain_text,
+                        pinned, byte_size, file_count, has_rich_format,
+                        created_at_ms, last_used_at_ms, blob_disk_bytes, thumb_disk_bytes
+                    ) VALUES ('text', ?1, ?2, '', ?2, 0, ?3, 0, 0, ?4, ?4, 0, 0)",
+                )
+                .unwrap();
+            let base = now_ms() - 200_000;
+            for i in 0..100_000i64 {
+                let text = if i == 50_000 {
+                    "Cliply 10万条极限压测命中词_TARGET_NEEDLE_100K".to_string()
+                } else {
+                    format!("第 {i} 条历史记录 cliply extreme benchmark item_{i}")
+                };
+                let hash = format!("seedhash_{i:08}");
+                let ts = base + i;
+                stmt.execute(rusqlite::params![hash, text, text.len() as i64, ts])
+                    .unwrap();
+            }
+        }
+        conn.execute_batch("COMMIT;").unwrap();
+    }
+    let t_open = Instant::now();
+    let store_100k = ClipboardStore::open(&dir_100k).unwrap();
+    let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
+    let epoch_100k = store_100k.policy_epoch();
+
+    let t_page = Instant::now();
+    let page0 = store_100k
+        .query(&QueryRequest {
+            request_id: 1,
+            text: String::new(),
+            filter: FilterKind::All,
+            offset: 0,
+            limit: 200,
+        })
+        .unwrap();
+    let page_ms = t_page.elapsed().as_secs_f64() * 1000.0;
+
+    let t_search = Instant::now();
+    let hits = store_100k
+        .query(&QueryRequest {
+            request_id: 2,
+            text: "TARGET_NEEDLE_100K".to_string(),
+            filter: FilterKind::All,
+            offset: 0,
+            limit: 50,
+        })
+        .unwrap();
+    let search_ms = t_search.elapsed().as_secs_f64() * 1000.0;
+
+    let t_ingest = Instant::now();
+    let res = store_100k
+        .ingest(
+            CaptureSnapshot {
+                change_count: 999_999,
+                observed_at_ms: now_ms(),
+                source: SourceApp {
+                    bundle_id: None,
+                    name: None,
+                },
+                payload: CapturePayload::Text {
+                    plain: "100k_new_live_paste_after_seed".to_string(),
+                    rtf: None,
+                    html: None,
+                },
+                policy_epoch: epoch_100k,
+            },
+            epoch_100k,
+        )
+        .unwrap();
+    let ingest_100k_ms = t_ingest.elapsed().as_secs_f64() * 1000.0;
+    let fp_100k = process_footprint_bytes().unwrap_or(0);
+
+    println!(
+        "EXTREME_100K total={} open={open_ms:.1}ms page0={page_ms:.1}ms fts_search={search_ms:.1}ms(hits={}) live_ingest={ingest_100k_ms:.1}ms({res:?}) fp={:.2}MiB",
+        page0.total_count,
+        hits.total_count,
+        fp_100k as f64 / 1_048_576.0
+    );
+    assert_eq!(page0.total_count, 100_000);
+    assert_eq!(hits.total_count, 1);
+    assert!(matches!(res, IngestOutcome::Inserted { evicted: 1, .. }));
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir_100k);
+}

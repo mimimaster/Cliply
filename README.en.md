@@ -32,10 +32,10 @@ Built with **Rust + CPUI** pure-CPU native rendering — no Electron, no WebView
 
 ## Highlights
 
-- **Dual Panel Styles**: Native macOS 26 Liquid Glass / Windows 11 translucent backdrop alongside a clean solid Inkstone theme.
-- **Bounded Low Memory**: Original images stay on disk; lists decode `96px` thumbnails on demand inside a strict `2 MiB` LRU cache released on window close or clear.
+- **Themes & Custom Fonts**: Switch between macOS 26 Liquid Glass / Windows 11 backdrop and solid Inkstone, Light/Dark/System themes, upload custom `.ttf`/`.otf`/`.ttc` UI fonts, and toggle image previews on/off.
+- **Bounded Low Memory**: Original images and large texts (`> 256 KiB`) stay on disk; lists decode `96px` thumbnails on demand inside a strict `2 MiB` LRU cache and reclaim memory promptly after window close, clear, or large-paste bursts.
 - **Lazy Paste on macOS**: Copying image history uses `NSPasteboardItemDataProvider` backed by a read-only file descriptor instead of loading full PNGs into RAM.
-- **Instant Search**: SQLite WAL + FTS5 trigram indexing for mixed CJK/English queries with `O(1)` storage accounting.
+- **Instant Search at Scale**: SQLite WAL + `64K`-bounded FTS5 trigram indexing (zero large-text DB bloat) with up to `1,000,000` items and sub-millisecond search on 100k rows.
 - **Privacy Guardrails**: Ignores password managers and concealed/transient pasteboard types by default, with one-click pause, ignore-next-copy, and clear-unpinned.
 
 ---

@@ -2,14 +2,16 @@ pub mod blobs;
 pub mod db;
 pub mod settings;
 
-use std::io::Cursor;
+use std::fs;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::contracts::{
-    now_ms, AppSettings, CapturePayload, CaptureSnapshot, ClearScope, IngestOutcome,
-    IngestRejectReason, ItemDetail, QueryPage, QueryRequest, StorageStats, MAX_IMAGE_DIMENSION,
+    now_ms, AppSettings, CapturePayload, CaptureSnapshot, ClearScope, CustomFontEntry,
+    IngestOutcome, IngestRejectReason, ItemDetail, QueryPage, QueryRequest, StorageStats,
+    MAX_CUSTOM_FONT_BYTES, MAX_IMAGE_DIMENSION,
 };
 use blobs::{ensure_private_dir, BlobStore};
 use db::ClipboardDb;
@@ -39,7 +41,9 @@ impl ClipboardStore {
         let blobs = BlobStore::open(data_dir)?;
         let _ = blobs.cleanup_tmp()?;
 
-        let db = ClipboardDb::open(&data_dir.join("cliply.db"), &blobs)?;
+        let mut db = ClipboardDb::open(&data_dir.join("cliply.db"), &blobs)?;
+        // Enforce max_items cap on startup (O(1) when within quota) before cleaning any orphan blobs.
+        let _ = db.enforce_startup_max_items(settings.max_items, &blobs);
         // Self-heal orphan files left by any previous crash so they never starve disk quota.
         let _ = db.gc_orphans(&blobs);
 
@@ -61,6 +65,109 @@ impl ClipboardStore {
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    pub fn fonts_dir(&self) -> PathBuf {
+        self.data_dir.join("fonts")
+    }
+
+    pub fn custom_font_path(&self, file_name: &str) -> Option<PathBuf> {
+        let safe = safe_font_filename(file_name)?;
+        let path = self.fonts_dir().join(safe);
+        path.is_file().then_some(path)
+    }
+
+    pub fn list_custom_fonts(&self) -> Vec<CustomFontEntry> {
+        let dir = self.fonts_dir();
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() || !has_supported_font_ext(&path) {
+                continue;
+            }
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let display_name = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(file_name)
+                .to_string();
+            out.push(CustomFontEntry {
+                file_name: file_name.to_string(),
+                display_name,
+            });
+        }
+        out.sort_by(|a, b| {
+            a.display_name
+                .to_ascii_lowercase()
+                .cmp(&b.display_name.to_ascii_lowercase())
+        });
+        out
+    }
+
+    pub fn import_custom_font(&self, source: &Path) -> Result<CustomFontEntry, String> {
+        if !source.is_file() {
+            return Err("字体文件不存在".to_string());
+        }
+        if !has_supported_font_ext(source) {
+            return Err("仅支持 .ttf / .otf / .ttc 字体文件".to_string());
+        }
+        let meta = fs::metadata(source).map_err(|e| format!("读取字体文件失败：{e}"))?;
+        if meta.len() < 12 {
+            return Err("字体文件无效".to_string());
+        }
+        if meta.len() > MAX_CUSTOM_FONT_BYTES {
+            return Err("字体文件超过 64 MB 上限".to_string());
+        }
+        let mut header = [0u8; 4];
+        {
+            let mut file = fs::File::open(source).map_err(|e| format!("打开字体文件失败：{e}"))?;
+            file.read_exact(&mut header)
+                .map_err(|e| format!("读取字体文件头失败：{e}"))?;
+        }
+        if !is_supported_font_magic(&header) {
+            return Err("不是有效的 TTF / OTF / TTC 字体文件".to_string());
+        }
+        let raw_name = source
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| "字体文件名无效".to_string())?;
+        let file_name =
+            safe_font_filename(raw_name).ok_or_else(|| "字体文件名不合法".to_string())?;
+
+        let dir = self.fonts_dir();
+        ensure_private_dir(&dir)?;
+        let dest = dir.join(&file_name);
+        if dest != source {
+            fs::copy(source, &dest).map_err(|e| format!("保存字体文件失败：{e}"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o600));
+            }
+        }
+        let display_name = dest
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&file_name)
+            .to_string();
+        Ok(CustomFontEntry {
+            file_name,
+            display_name,
+        })
+    }
+
+    pub fn delete_custom_font(&self, file_name: &str) -> Result<(), String> {
+        let safe = safe_font_filename(file_name).ok_or_else(|| "字体文件名不合法".to_string())?;
+        let path = self.fonts_dir().join(safe);
+        if path.is_file() {
+            fs::remove_file(&path).map_err(|e| format!("删除字体失败：{e}"))?;
+        }
+        Ok(())
     }
 
     pub fn settings(&self) -> AppSettings {
@@ -363,4 +470,31 @@ fn privacy_policy_changed(old: &AppSettings, new: &AppSettings) -> bool {
         || old.max_item_mb != new.max_item_mb
         || old.ignored_bundle_ids != new.ignored_bundle_ids
         || old.ignored_utis != new.ignored_utis
+}
+
+fn safe_font_filename(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn has_supported_font_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "ttf" | "otf" | "ttc"))
+}
+
+fn is_supported_font_magic(header: &[u8; 4]) -> bool {
+    matches!(
+        header,
+        [0x00, 0x01, 0x00, 0x00] | b"true" | b"OTTO" | b"ttcf"
+    )
 }

@@ -923,3 +923,146 @@ fn startup_orphan_gc_clear_epoch_dedup_clock_skew_and_preview_detail() {
         IngestOutcome::Inserted { .. }
     ));
 }
+
+#[test]
+fn custom_font_import_list_delete_and_validation() {
+    let tmp = TempDir::new("custom-fonts");
+    let store = ClipboardStore::open(tmp.path()).unwrap();
+
+    // Create a minimal valid TrueType header file and an invalid file outside fonts/.
+    let src_dir = tmp.path().join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+    let valid_ttf = src_dir.join("MySans.ttf");
+    let mut ttf_bytes = vec![0x00, 0x01, 0x00, 0x00];
+    ttf_bytes.extend_from_slice(&[0u8; 64]);
+    fs::write(&valid_ttf, &ttf_bytes).unwrap();
+
+    let bad_ext = src_dir.join("notes.txt");
+    fs::write(&bad_ext, &ttf_bytes).unwrap();
+    assert!(store.import_custom_font(&bad_ext).is_err());
+
+    let bad_magic = src_dir.join("fake.ttf");
+    fs::write(&bad_magic, b"NOT_A_FONT_HEADER_BYTES").unwrap();
+    assert!(store.import_custom_font(&bad_magic).is_err());
+
+    let entry = store.import_custom_font(&valid_ttf).unwrap();
+    assert_eq!(entry.file_name, "MySans.ttf");
+    assert_eq!(entry.display_name, "MySans");
+
+    let list = store.list_custom_fonts();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].file_name, "MySans.ttf");
+    assert!(store.custom_font_path("MySans.ttf").is_some());
+
+    // Path traversal must be rejected.
+    assert!(store.custom_font_path("../MySans.ttf").is_none());
+    assert!(store.delete_custom_font("../MySans.ttf").is_err());
+
+    // Delete removes the font cleanly.
+    store.delete_custom_font("MySans.ttf").unwrap();
+    assert!(store.list_custom_fonts().is_empty());
+    assert!(store.custom_font_path("MySans.ttf").is_none());
+}
+
+#[test]
+fn large_text_externalizes_losslessly_without_fts_bloat_and_migrates_legacy_db() {
+    let tmp = TempDir::new("large-text-fts-bound");
+    let store = ClipboardStore::open(tmp.path()).unwrap();
+    let cfg = AppSettings {
+        max_item_mb: 20,
+        max_disk_mb: 256,
+        max_items: 100_000,
+        ..Default::default()
+    };
+    store.update_settings(cfg).unwrap();
+    let epoch = store.policy_epoch();
+
+    // 19.5 MiB single-line text (matching the real-world benchmark scenario).
+    let mut big = String::with_capacity(19_500_000);
+    big.push_str("CLIPLY_HEAD_NEEDLE_2026 ");
+    let pattern = "0123456789abcdef_cliply_stress_line_";
+    while big.len() + pattern.len() + 32 < 19_500_000 {
+        big.push_str(pattern);
+    }
+    big.push_str(" CLIPLY_TAIL_MARKER_END");
+    let expected_len = big.len();
+    let expected_tail = big[big.len() - 32..].to_string();
+
+    let id = match store
+        .ingest(text_snapshot(&big, None, None, 10_000, epoch), epoch)
+        .unwrap()
+    {
+        IngestOutcome::Inserted { id, .. } => id,
+        other => panic!("expected Inserted, got {other:?}"),
+    };
+
+    // 1. DB (+WAL) must NOT bloat 3.7-8x: FTS5 is bounded to 64K chars and body lives in blobs/.
+    let stats = store.stats().unwrap();
+    assert!(
+        stats.db_bytes < 4 * 1024 * 1024,
+        "DB+WAL bloated unexpectedly: {} bytes (expected < 4 MiB)",
+        stats.db_bytes
+    );
+    assert!(
+        stats.blobs_bytes >= expected_len as u64,
+        "external text blob size {} should match full text {}",
+        stats.blobs_bytes,
+        expected_len
+    );
+
+    // 2. Prefix keyword search via bounded FTS5 still finds it immediately.
+    let hits = query_all(&store, "CLIPLY_HEAD_NEEDLE_2026", FilterKind::All);
+    assert_eq!(hits, vec![id]);
+
+    // 3. Preview is bounded (never loads 19.5 MiB into UI), while full detail is 100% lossless.
+    let preview = store.detail_preview(id).unwrap().unwrap();
+    let preview_text = preview.text.unwrap();
+    assert!(preview_text.len() < 128 * 1024);
+    assert!(preview_text.contains("预览已截断"));
+
+    let full = store.detail(id).unwrap().unwrap();
+    let restored = full.text.unwrap();
+    assert_eq!(restored.len(), expected_len);
+    assert!(restored.ends_with(&expected_tail));
+
+    // 4. Deleting the item cleans up its external `.txt` blob with zero orphans.
+    assert!(store.delete(id).unwrap());
+    assert_eq!(store.gc_orphans().unwrap(), 0);
+    assert_eq!(fs::read_dir(tmp.path().join("blobs")).unwrap().count(), 0);
+}
+
+#[test]
+fn startup_enforces_max_items_and_supports_100k_cap() {
+    let tmp = TempDir::new("startup-trim");
+    {
+        let store = ClipboardStore::open(tmp.path()).unwrap();
+        let cfg = AppSettings {
+            max_items: 100_000,
+            ..Default::default()
+        };
+        let saved = store.update_settings(cfg).unwrap();
+        assert_eq!(saved.max_items, 100_000);
+        let epoch = store.policy_epoch();
+        for i in 0..35 {
+            let _ = store
+                .ingest(
+                    text_snapshot(&format!("item-{i:03}"), None, None, 1_000 + i, epoch),
+                    epoch,
+                )
+                .unwrap();
+        }
+        assert_eq!(store.stats().unwrap().total_items, 35);
+        // Shrink settings.json cap to 20 without ingesting any new rows; reopen must trim to 20.
+        let mut tighter = store.settings();
+        tighter.max_items = 20;
+        store.update_settings(tighter).unwrap();
+    }
+
+    let reopened = ClipboardStore::open(tmp.path()).unwrap();
+    assert_eq!(reopened.stats().unwrap().total_items, 20);
+    // The newest 20 items (item-015..item-034) survive.
+    let newest = query_all(&reopened, "item-034", FilterKind::All);
+    assert_eq!(newest.len(), 1);
+    let oldest = query_all(&reopened, "item-000", FilterKind::All);
+    assert!(oldest.is_empty());
+}

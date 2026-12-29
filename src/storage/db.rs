@@ -18,6 +18,12 @@ use crate::storage::blobs::BlobStore;
 const MS_PER_DAY: i64 = 86_400_000;
 const MS_PER_MINUTE: i64 = 60_000;
 const SUMMARY_MAX_CHARS: usize = 120;
+/// Hard ceiling on characters indexed per item in FTS5 trigram so multi-megabyte pastes
+/// never inflate the SQLite database 3-8x while still keeping the full original text lossless.
+pub const FTS_TEXT_MAX_CHARS: usize = 65_536;
+/// Plain-text items larger than this threshold store their full UTF-8 body in `blobs/<hash>.txt`,
+/// keeping only the bounded prefix in `items.plain_text` for fast FTS/LIKE search and low DB bloat.
+pub const INLINE_TEXT_MAX_BYTES: usize = 256 * 1024;
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS items (
@@ -27,6 +33,7 @@ CREATE TABLE IF NOT EXISTS items (
     title TEXT NOT NULL,
     subtitle TEXT NOT NULL,
     plain_text TEXT,
+    text_blob TEXT,
     rtf_blob TEXT,
     html_blob TEXT,
     image_blob TEXT,
@@ -49,6 +56,8 @@ CREATE INDEX IF NOT EXISTS idx_items_sort
     ON items(pinned DESC, last_used_at_ms DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_items_kind
     ON items(kind, pinned DESC, last_used_at_ms DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_items_unpinned_evict
+    ON items(pinned, last_used_at_ms ASC, id ASC);
 "#;
 
 const FTS_SQL: &str = r#"
@@ -58,8 +67,6 @@ CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(
     plain_text,
     file_paths_json,
     source_name,
-    content='items',
-    content_rowid='id',
     tokenize='trigram'
 );
 CREATE TRIGGER IF NOT EXISTS items_ai AFTER INSERT ON items BEGIN
@@ -68,42 +75,24 @@ CREATE TRIGGER IF NOT EXISTS items_ai AFTER INSERT ON items BEGIN
         new.id,
         new.title,
         new.subtitle,
-        COALESCE(new.plain_text, ''),
-        COALESCE(new.file_paths_json, ''),
+        SUBSTR(COALESCE(new.plain_text, ''), 1, 65536),
+        SUBSTR(COALESCE(new.file_paths_json, ''), 1, 16384),
         COALESCE(new.source_name, '')
     );
 END;
 CREATE TRIGGER IF NOT EXISTS items_ad AFTER DELETE ON items BEGIN
-    INSERT INTO items_fts(items_fts, rowid, title, subtitle, plain_text, file_paths_json, source_name)
-    VALUES (
-        'delete',
-        old.id,
-        old.title,
-        old.subtitle,
-        COALESCE(old.plain_text, ''),
-        COALESCE(old.file_paths_json, ''),
-        COALESCE(old.source_name, '')
-    );
+    DELETE FROM items_fts WHERE rowid = old.id;
 END;
 CREATE TRIGGER IF NOT EXISTS items_au
 AFTER UPDATE OF title, subtitle, plain_text, file_paths_json, source_name ON items BEGIN
-    INSERT INTO items_fts(items_fts, rowid, title, subtitle, plain_text, file_paths_json, source_name)
-    VALUES (
-        'delete',
-        old.id,
-        old.title,
-        old.subtitle,
-        COALESCE(old.plain_text, ''),
-        COALESCE(old.file_paths_json, ''),
-        COALESCE(old.source_name, '')
-    );
+    DELETE FROM items_fts WHERE rowid = old.id;
     INSERT INTO items_fts(rowid, title, subtitle, plain_text, file_paths_json, source_name)
     VALUES (
         new.id,
         new.title,
         new.subtitle,
-        COALESCE(new.plain_text, ''),
-        COALESCE(new.file_paths_json, ''),
+        SUBSTR(COALESCE(new.plain_text, ''), 1, 65536),
+        SUBSTR(COALESCE(new.file_paths_json, ''), 1, 16384),
         COALESCE(new.source_name, '')
     );
 END;
@@ -112,6 +101,7 @@ END;
 #[derive(Debug)]
 struct BlobRefs {
     id: i64,
+    text_blob: Option<String>,
     rtf_blob: Option<String>,
     html_blob: Option<String>,
     image_blob: Option<String>,
@@ -127,6 +117,11 @@ impl BlobRefs {
 
     fn delete_files(&self, blobs: &BlobStore) -> usize {
         let mut failed = 0usize;
+        if let Some(ref name) = self.text_blob {
+            if blobs.delete_blob(name).is_err() {
+                failed += 1;
+            }
+        }
         if let Some(ref name) = self.rtf_blob {
             if blobs.delete_blob(name).is_err() {
                 failed += 1;
@@ -157,6 +152,7 @@ struct PreparedItem {
     title: String,
     subtitle: String,
     plain_text: Option<String>,
+    text_bytes: Option<Vec<u8>>,
     rtf_bytes: Option<Vec<u8>>,
     html_bytes: Option<Vec<u8>>,
     image_bytes: Option<Vec<u8>>,
@@ -220,23 +216,7 @@ impl ClipboardDb {
             }
         }
 
-        let had_fts: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'items_fts'",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|err| format!("检查 FTS5 表失败: {err}"))?;
-
-        let fts_enabled = conn.execute_batch(FTS_SQL).is_ok();
-        if fts_enabled && had_fts == 0 {
-            let existing_rows: i64 = conn
-                .query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))
-                .unwrap_or(0);
-            if existing_rows > 0 {
-                let _ = conn.execute("INSERT INTO items_fts(items_fts) VALUES('rebuild')", []);
-            }
-        }
+        let fts_enabled = ensure_bounded_fts(&conn);
 
         Ok(Self {
             conn,
@@ -244,6 +224,66 @@ impl ClipboardDb {
             fts_enabled,
             revision: 1,
         })
+    }
+
+    /// Trims unpinned rows exceeding `settings.max_items` on startup using an O(1) indexed count check.
+    /// Does not purge by wall-clock `retention_days` on open so offline/relative-timestamp databases stay intact.
+    pub fn enforce_startup_max_items(
+        &mut self,
+        max_items: usize,
+        blobs: &BlobStore,
+    ) -> Result<usize, String> {
+        let cap = max_items.max(1);
+        let unpinned_count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM items WHERE pinned = 0", [], |row| {
+                row.get(0)
+            })
+            .map_err(|err| format!("启动检查条数失败: {err}"))?;
+        let excess = (unpinned_count.max(0) as usize).saturating_sub(cap);
+        if excess == 0 {
+            return Ok(0);
+        }
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| format!("开启启动裁剪事务失败: {err}"))?;
+        let to_evict = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, text_blob, rtf_blob, html_blob, image_blob, thumb_blob,
+                            blob_disk_bytes, thumb_disk_bytes
+                     FROM items
+                     WHERE pinned = 0
+                     ORDER BY last_used_at_ms ASC, id ASC
+                     LIMIT ?1",
+                )
+                .map_err(|err| format!("准备启动裁剪查询失败: {err}"))?;
+            let collected = stmt
+                .query_map(params![excess as i64], map_blob_refs)
+                .map_err(|err| format!("执行启动裁剪查询失败: {err}"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|err| format!("读取启动裁剪行失败: {err}"))?;
+            collected
+        };
+        for item in &to_evict {
+            tx.execute("DELETE FROM items WHERE id = ?1", params![item.id])
+                .map_err(|err| format!("启动裁剪条目 {} 失败: {err}", item.id))?;
+        }
+        tx.commit()
+            .map_err(|err| format!("提交启动裁剪事务失败: {err}"))?;
+
+        for item in &to_evict {
+            let _ = item.delete_files(blobs);
+        }
+        if !to_evict.is_empty() {
+            self.revision = self.revision.saturating_add(1);
+            let _ = self
+                .conn
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;");
+        }
+        Ok(to_evict.len())
     }
 
     pub fn db_path(&self) -> &Path {
@@ -380,8 +420,18 @@ impl ClipboardDb {
             Option<String>,
             Option<String>,
             Option<String>,
+            Option<String>,
         );
         let write_res = (|| -> Result<WrittenBlobRefs, String> {
+            let text_ref = match prepared.text_bytes {
+                Some(ref bytes) => {
+                    let rel = format!("{}.txt", prepared.content_hash);
+                    blobs.write_blob(&rel, bytes)?;
+                    written_blobs.push(rel.clone());
+                    Some(rel)
+                }
+                None => None,
+            };
             let rtf_ref = match prepared.rtf_bytes {
                 Some(ref bytes) => {
                     let rel = format!("{}.rtf", prepared.content_hash);
@@ -418,10 +468,10 @@ impl ClipboardDb {
                 }
                 None => None,
             };
-            Ok((rtf_ref, html_ref, image_ref, thumb_ref))
+            Ok((text_ref, rtf_ref, html_ref, image_ref, thumb_ref))
         })();
 
-        let (rtf_ref, html_ref, image_ref, thumb_ref) = match write_res {
+        let (text_ref, rtf_ref, html_ref, image_ref, thumb_ref) = match write_res {
             Ok(refs) => refs,
             Err(err) => {
                 cleanup_written_files(blobs, &written_blobs, &written_thumbs);
@@ -430,6 +480,7 @@ impl ClipboardDb {
         };
 
         // Drop large byte buffers immediately after writing them to disk so RAM stays flat.
+        drop(prepared.text_bytes);
         drop(prepared.rtf_bytes);
         drop(prepared.html_bytes);
         drop(prepared.image_bytes);
@@ -475,18 +526,18 @@ impl ClipboardDb {
             tx.execute(
                 "INSERT INTO items (
                     kind, content_hash, title, subtitle, plain_text,
-                    rtf_blob, html_blob, image_blob, thumb_blob, file_paths_json,
+                    text_blob, rtf_blob, html_blob, image_blob, thumb_blob, file_paths_json,
                     source_name, source_bundle_id, pinned, byte_size,
                     width, height, file_count, has_rich_format,
                     created_at_ms, last_used_at_ms,
                     blob_disk_bytes, thumb_disk_bytes
                 ) VALUES (
                     ?1, ?2, ?3, ?4, ?5,
-                    ?6, ?7, ?8, ?9, ?10,
-                    ?11, ?12, 0, ?13,
-                    ?14, ?15, ?16, ?17,
-                    ?18, ?19,
-                    ?20, ?21
+                    ?6, ?7, ?8, ?9, ?10, ?11,
+                    ?12, ?13, 0, ?14,
+                    ?15, ?16, ?17, ?18,
+                    ?19, ?20,
+                    ?21, ?22
                 )",
                 params![
                     prepared.kind.as_str(),
@@ -494,6 +545,7 @@ impl ClipboardDb {
                     prepared.title,
                     prepared.subtitle,
                     prepared.plain_text,
+                    text_ref,
                     rtf_ref,
                     html_ref,
                     image_ref,
@@ -535,6 +587,9 @@ impl ClipboardDb {
             }
             Ok(outcome) => {
                 self.revision = self.revision.saturating_add(1);
+                if prepared.byte_size >= 512 * 1024 {
+                    let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
+                }
                 Ok(outcome)
             }
             Err(err) => {
@@ -689,19 +744,21 @@ impl ClipboardDb {
                 "SELECT id, kind, title, subtitle, source_name, source_bundle_id,
                         pinned, byte_size, width, height, content_hash, thumb_blob,
                         created_at_ms, last_used_at_ms, has_rich_format, file_count,
-                        plain_text, rtf_blob, html_blob, image_blob, file_paths_json
+                        plain_text, text_blob, rtf_blob, html_blob, image_blob, file_paths_json
                  FROM items WHERE id = ?1",
                 params![id],
                 |r| {
                     let summary = map_summary(r)?;
                     let plain_text: Option<String> = r.get(16)?;
-                    let rtf_blob: Option<String> = r.get(17)?;
-                    let html_blob: Option<String> = r.get(18)?;
-                    let image_blob: Option<String> = r.get(19)?;
-                    let file_paths_json: Option<String> = r.get(20)?;
+                    let text_blob: Option<String> = r.get(17)?;
+                    let rtf_blob: Option<String> = r.get(18)?;
+                    let html_blob: Option<String> = r.get(19)?;
+                    let image_blob: Option<String> = r.get(20)?;
+                    let file_paths_json: Option<String> = r.get(21)?;
                     Ok((
                         summary,
                         plain_text,
+                        text_blob,
                         rtf_blob,
                         html_blob,
                         image_blob,
@@ -712,10 +769,30 @@ impl ClipboardDb {
             .optional()
             .map_err(|err| format!("读取条目 {id} 详情失败: {err}"))?;
 
-        let Some((summary, mut plain_text, rtf_blob, html_blob, image_blob, file_paths_json)) = row
+        let Some((
+            summary,
+            mut plain_text,
+            text_blob,
+            rtf_blob,
+            html_blob,
+            image_blob,
+            file_paths_json,
+        )) = row
         else {
             return Ok(None);
         };
+
+        if let Some(ref rel) = text_blob {
+            if text_byte_limit.is_none() {
+                let raw = blobs.read_blob(rel)?;
+                plain_text = Some(String::from_utf8_lossy(&raw).into_owned());
+            } else if let Some(ref mut preview) = plain_text {
+                if !preview.ends_with("（预览已截断，完整内容将在复制/粘贴时还原）")
+                {
+                    preview.push_str("\n…（预览已截断，完整内容将在复制/粘贴时还原）");
+                }
+            }
+        }
 
         if let (Some(limit), Some(ref mut text)) = (text_byte_limit, plain_text.as_mut()) {
             if text.len() > limit {
@@ -823,20 +900,10 @@ impl ClipboardDb {
         let refs = self
             .conn
             .query_row(
-                "SELECT id, rtf_blob, html_blob, image_blob, thumb_blob, blob_disk_bytes, thumb_disk_bytes
+                "SELECT id, text_blob, rtf_blob, html_blob, image_blob, thumb_blob, blob_disk_bytes, thumb_disk_bytes
                  FROM items WHERE id = ?1",
                 params![id],
-                |row| {
-                    Ok(BlobRefs {
-                        id: row.get(0)?,
-                        rtf_blob: row.get(1)?,
-                        html_blob: row.get(2)?,
-                        image_blob: row.get(3)?,
-                        thumb_blob: row.get(4)?,
-                        blob_disk_bytes: row.get::<_, i64>(5)?.max(0) as u64,
-                        thumb_disk_bytes: row.get::<_, i64>(6)?.max(0) as u64,
-                    })
-                },
+                map_blob_refs,
             )
             .optional()
             .map_err(|err| format!("查询待删条目 {id} 失败: {err}"))?;
@@ -872,19 +939,19 @@ impl ClipboardDb {
 
         let (select_sql, delete_sql, cutoff) = match scope {
             ClearScope::Last5Minutes => (
-                "SELECT id, rtf_blob, html_blob, image_blob, thumb_blob, blob_disk_bytes, thumb_disk_bytes
+                "SELECT id, text_blob, rtf_blob, html_blob, image_blob, thumb_blob, blob_disk_bytes, thumb_disk_bytes
                  FROM items WHERE pinned = 0 AND last_used_at_ms >= ?1",
                 "DELETE FROM items WHERE pinned = 0 AND last_used_at_ms >= ?1",
                 Some(now_ms.saturating_sub(5 * MS_PER_MINUTE)),
             ),
             ClearScope::Last15Minutes => (
-                "SELECT id, rtf_blob, html_blob, image_blob, thumb_blob, blob_disk_bytes, thumb_disk_bytes
+                "SELECT id, text_blob, rtf_blob, html_blob, image_blob, thumb_blob, blob_disk_bytes, thumb_disk_bytes
                  FROM items WHERE pinned = 0 AND last_used_at_ms >= ?1",
                 "DELETE FROM items WHERE pinned = 0 AND last_used_at_ms >= ?1",
                 Some(now_ms.saturating_sub(15 * MS_PER_MINUTE)),
             ),
             ClearScope::AllUnpinned => (
-                "SELECT id, rtf_blob, html_blob, image_blob, thumb_blob, blob_disk_bytes, thumb_disk_bytes
+                "SELECT id, text_blob, rtf_blob, html_blob, image_blob, thumb_blob, blob_disk_bytes, thumb_disk_bytes
                  FROM items WHERE pinned = 0",
                 "DELETE FROM items WHERE pinned = 0",
                 None,
@@ -895,24 +962,13 @@ impl ClipboardDb {
             let mut stmt = tx
                 .prepare(select_sql)
                 .map_err(|err| format!("准备清理查询失败: {err}"))?;
-            let mapper = |row: &Row<'_>| {
-                Ok(BlobRefs {
-                    id: row.get(0)?,
-                    rtf_blob: row.get(1)?,
-                    html_blob: row.get(2)?,
-                    image_blob: row.get(3)?,
-                    thumb_blob: row.get(4)?,
-                    blob_disk_bytes: row.get::<_, i64>(5)?.max(0) as u64,
-                    thumb_disk_bytes: row.get::<_, i64>(6)?.max(0) as u64,
-                })
-            };
             let collected = match cutoff {
                 Some(ts) => stmt
-                    .query_map(params![ts], mapper)
+                    .query_map(params![ts], map_blob_refs)
                     .map_err(|err| format!("查询待清理条目失败: {err}"))?
                     .collect::<Result<Vec<_>, _>>(),
                 None => stmt
-                    .query_map([], mapper)
+                    .query_map([], map_blob_refs)
                     .map_err(|err| format!("查询待清理条目失败: {err}"))?
                     .collect::<Result<Vec<_>, _>>(),
             };
@@ -995,7 +1051,7 @@ impl ClipboardDb {
 
         let mut stmt = self
             .conn
-            .prepare("SELECT rtf_blob, html_blob, image_blob, thumb_blob FROM items")
+            .prepare("SELECT text_blob, rtf_blob, html_blob, image_blob, thumb_blob FROM items")
             .map_err(|err| format!("准备孤立文件扫描查询失败: {err}"))?;
         let rows = stmt
             .query_map([], |row| {
@@ -1004,13 +1060,17 @@ impl ClipboardDb {
                     row.get::<_, Option<String>>(1)?,
                     row.get::<_, Option<String>>(2)?,
                     row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
                 ))
             })
             .map_err(|err| format!("执行孤立文件扫描失败: {err}"))?;
 
         for row_res in rows {
-            let (rtf, html, image, thumb) =
+            let (text, rtf, html, image, thumb) =
                 row_res.map_err(|err| format!("读取 Blob 引用失败: {err}"))?;
+            if let Some(name) = text {
+                keep_blobs.insert(name);
+            }
             if let Some(name) = rtf {
                 keep_blobs.insert(name);
             }
@@ -1088,6 +1148,19 @@ struct EvictionPlan {
     remaining_disk_bytes: u64,
 }
 
+fn map_blob_refs(row: &Row<'_>) -> rusqlite::Result<BlobRefs> {
+    Ok(BlobRefs {
+        id: row.get(0)?,
+        text_blob: row.get(1)?,
+        rtf_blob: row.get(2)?,
+        html_blob: row.get(3)?,
+        image_blob: row.get(4)?,
+        thumb_blob: row.get(5)?,
+        blob_disk_bytes: row.get::<_, i64>(6)?.max(0) as u64,
+        thumb_disk_bytes: row.get::<_, i64>(7)?.max(0) as u64,
+    })
+}
+
 fn plan_evictions(
     conn: &Connection,
     now_ms: i64,
@@ -1097,81 +1170,79 @@ fn plan_evictions(
     current_disk_bytes: u64,
     adding_one_item: bool,
 ) -> Result<EvictionPlan, String> {
+    let expiry_cutoff = now_ms.saturating_sub(i64::from(retention_days).saturating_mul(MS_PER_DAY));
+    let (unpinned_count_raw, min_ts): (i64, Option<i64>) = conn
+        .query_row(
+            "SELECT COUNT(*), MIN(last_used_at_ms) FROM items WHERE pinned = 0",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|err| format!("检查淘汰快速路径失败: {err}"))?;
+
+    let unpinned_count = unpinned_count_raw.max(0) as usize;
+    let mut projected_unpinned = unpinned_count.saturating_add(usize::from(adding_one_item));
+    let mut remaining_disk_bytes = current_disk_bytes;
+    let has_expired = min_ts.is_some_and(|ts| ts < expiry_cutoff);
+
+    // O(1) fast path: when count, expiry, and disk are all within quota, avoid scanning rows.
+    if unpinned_count == 0
+        || (!has_expired
+            && projected_unpinned <= max_items
+            && remaining_disk_bytes <= max_disk_bytes)
+    {
+        return Ok(EvictionPlan {
+            to_evict: Vec::new(),
+            remaining_disk_bytes,
+        });
+    }
+
+    // Stream oldest unpinned rows in bounded batches using `idx_items_unpinned_evict`.
+    const BATCH_SIZE: i64 = 512;
+    let mut to_evict = Vec::new();
+    let mut offset: i64 = 0;
+
     let mut stmt = conn
         .prepare(
-            "SELECT id, rtf_blob, html_blob, image_blob, thumb_blob, blob_disk_bytes, thumb_disk_bytes, last_used_at_ms
+            "SELECT id, text_blob, rtf_blob, html_blob, image_blob, thumb_blob,
+                    blob_disk_bytes, thumb_disk_bytes, last_used_at_ms
              FROM items
              WHERE pinned = 0
-             ORDER BY last_used_at_ms ASC, id ASC",
+             ORDER BY last_used_at_ms ASC, id ASC
+             LIMIT ?1 OFFSET ?2",
         )
-        .map_err(|err| format!("准备淘汰扫描查询失败: {err}"))?;
+        .map_err(|err| format!("准备分批淘汰查询失败: {err}"))?;
 
-    let unpinned_rows = stmt
-        .query_map([], |row| {
-            Ok((
-                BlobRefs {
-                    id: row.get(0)?,
-                    rtf_blob: row.get(1)?,
-                    html_blob: row.get(2)?,
-                    image_blob: row.get(3)?,
-                    thumb_blob: row.get(4)?,
-                    blob_disk_bytes: row.get::<_, i64>(5)?.max(0) as u64,
-                    thumb_disk_bytes: row.get::<_, i64>(6)?.max(0) as u64,
-                },
-                row.get::<_, i64>(7)?,
-            ))
-        })
-        .map_err(|err| format!("执行淘汰扫描失败: {err}"))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|err| format!("读取淘汰候选失败: {err}"))?;
+    loop {
+        let batch: Vec<(BlobRefs, i64)> = stmt
+            .query_map(params![BATCH_SIZE, offset], |row| {
+                Ok((map_blob_refs(row)?, row.get::<_, i64>(8)?))
+            })
+            .map_err(|err| format!("执行分批淘汰查询失败: {err}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| format!("读取淘汰批次失败: {err}"))?;
 
-    let expiry_cutoff = now_ms.saturating_sub(i64::from(retention_days).saturating_mul(MS_PER_DAY));
-    let mut selected_ids = HashSet::new();
-    let mut to_evict = Vec::new();
-    let mut remaining_disk_bytes = current_disk_bytes;
-    // `max_items` caps UNPINNED items only; pinned items are strictly exempt and never shrink unpinned capacity.
-    let mut projected_unpinned = unpinned_rows
-        .len()
-        .saturating_add(usize::from(adding_one_item));
+        if batch.is_empty() {
+            break;
+        }
+        let batch_len = batch.len() as i64;
+        offset = offset.saturating_add(batch_len);
 
-    // 1. Expired unpinned items.
-    for (refs, last_used_at_ms) in &unpinned_rows {
-        if *last_used_at_ms < expiry_cutoff {
-            selected_ids.insert(refs.id);
+        let mut stopped_early = false;
+        for (refs, last_used_at_ms) in batch {
+            let need_more = last_used_at_ms < expiry_cutoff
+                || projected_unpinned > max_items
+                || remaining_disk_bytes > max_disk_bytes;
+            if !need_more {
+                stopped_early = true;
+                break;
+            }
             remaining_disk_bytes = remaining_disk_bytes.saturating_sub(refs.disk_bytes());
             projected_unpinned = projected_unpinned.saturating_sub(1);
-        }
-    }
-
-    // 2. Oldest unpinned items exceeding max_items.
-    if projected_unpinned > max_items {
-        for (refs, _) in &unpinned_rows {
-            if projected_unpinned <= max_items {
-                break;
-            }
-            if selected_ids.insert(refs.id) {
-                remaining_disk_bytes = remaining_disk_bytes.saturating_sub(refs.disk_bytes());
-                projected_unpinned = projected_unpinned.saturating_sub(1);
-            }
-        }
-    }
-
-    // 3. Oldest unpinned items exceeding max_disk_bytes.
-    if remaining_disk_bytes > max_disk_bytes {
-        for (refs, _) in &unpinned_rows {
-            if remaining_disk_bytes <= max_disk_bytes {
-                break;
-            }
-            if selected_ids.insert(refs.id) {
-                remaining_disk_bytes = remaining_disk_bytes.saturating_sub(refs.disk_bytes());
-                projected_unpinned = projected_unpinned.saturating_sub(1);
-            }
-        }
-    }
-
-    for (refs, _) in unpinned_rows {
-        if selected_ids.contains(&refs.id) {
             to_evict.push(refs);
+        }
+
+        if stopped_early || batch_len < BATCH_SIZE {
+            break;
         }
     }
 
@@ -1218,19 +1289,32 @@ fn prepare_item(
             let (title, subtitle) = summarize_text(&plain, SUMMARY_MAX_CHARS);
             let has_rich_format = rtf.is_some() || html.is_some();
 
+            let (plain_inline, text_bytes, text_blob_bytes) = if plain.len() > INLINE_TEXT_MAX_BYTES
+            {
+                let prefix = truncate_utf8_chars(&plain, FTS_TEXT_MAX_CHARS).to_string();
+                let raw = plain.into_bytes();
+                let len = raw.len() as u64;
+                (Some(prefix), Some(raw), len)
+            } else {
+                (Some(plain), None, 0)
+            };
+
             Ok(PreparedItem {
                 kind,
                 content_hash,
                 title,
                 subtitle,
-                plain_text: Some(plain),
+                plain_text: plain_inline,
+                text_bytes,
                 rtf_bytes: rtf,
                 html_bytes: html,
                 image_bytes: None,
                 thumb_bytes: None,
                 file_paths_json: None,
                 byte_size,
-                blob_disk_bytes: (rtf_len as u64).saturating_add(html_len as u64),
+                blob_disk_bytes: text_blob_bytes
+                    .saturating_add(rtf_len as u64)
+                    .saturating_add(html_len as u64),
                 thumb_disk_bytes: 0,
                 width: None,
                 height: None,
@@ -1270,6 +1354,7 @@ fn prepare_item(
                 title,
                 subtitle,
                 plain_text: None,
+                text_bytes: None,
                 rtf_bytes: None,
                 html_bytes: None,
                 image_bytes: Some(png),
@@ -1319,6 +1404,7 @@ fn prepare_item(
                 title,
                 subtitle,
                 plain_text: None,
+                text_bytes: None,
                 rtf_bytes: None,
                 html_bytes: None,
                 image_bytes: None,
@@ -1347,6 +1433,14 @@ fn migrate_disk_byte_columns(conn: &Connection, blobs: &BlobStore) -> Result<(),
         .map_err(|err| format!("解析表列信息失败: {err}"))?;
     drop(stmt);
 
+    if !cols.contains("text_blob") {
+        conn.execute("ALTER TABLE items ADD COLUMN text_blob TEXT", [])
+            .map_err(|err| format!("迁移添加 text_blob 列失败: {err}"))?;
+    }
+    let _ = conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_items_unpinned_evict ON items(pinned, last_used_at_ms ASC, id ASC)",
+        [],
+    );
     let mut migrated = false;
     if !cols.contains("blob_disk_bytes") {
         conn.execute(
@@ -1372,22 +1466,35 @@ fn migrate_disk_byte_columns(conn: &Connection, blobs: &BlobStore) -> Result<(),
             Option<String>,
             Option<String>,
             Option<String>,
+            Option<String>,
         );
         let rows: Vec<RowInfo> = {
             let mut q = conn
-                .prepare("SELECT id, rtf_blob, html_blob, image_blob, thumb_blob FROM items")
+                .prepare(
+                    "SELECT id, text_blob, rtf_blob, html_blob, image_blob, thumb_blob FROM items",
+                )
                 .map_err(|err| format!("迁移回填查询失败: {err}"))?;
             let collected = q
                 .query_map([], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
                 })
                 .map_err(|err| format!("迁移回填扫描失败: {err}"))?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|err| format!("迁移回填读取失败: {err}"))?;
             collected
         };
-        for (id, rtf, html, image, thumb) in rows {
+        for (id, text, rtf, html, image, thumb) in rows {
             let mut b = 0u64;
+            if let Some(ref rel) = text {
+                b = b.saturating_add(blobs.blob_file_bytes(rel));
+            }
             if let Some(ref rel) = rtf {
                 b = b.saturating_add(blobs.blob_file_bytes(rel));
             }
@@ -1407,6 +1514,82 @@ fn migrate_disk_byte_columns(conn: &Connection, blobs: &BlobStore) -> Result<(),
         }
     }
     Ok(())
+}
+
+/// Ensures `items_fts` uses the bounded standalone trigram schema (`SUBSTR(..., 1, 65536)`),
+/// transparently migrating legacy unbounded `content='items'` FTS5 databases on startup.
+fn ensure_bounded_fts(conn: &Connection) -> bool {
+    let fts_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'items_fts'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let trigger_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'items_ai'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+
+    let is_current = fts_sql
+        .as_deref()
+        .is_some_and(|s| !s.contains("content='items'"))
+        && trigger_sql
+            .as_deref()
+            .is_some_and(|s| s.contains("SUBSTR("));
+
+    if is_current {
+        return true;
+    }
+
+    let had_old = fts_sql.is_some();
+    if had_old {
+        let _ = conn.execute_batch(
+            "DROP TRIGGER IF EXISTS items_ai;
+             DROP TRIGGER IF EXISTS items_ad;
+             DROP TRIGGER IF EXISTS items_au;
+             DROP TABLE IF EXISTS items_fts;",
+        );
+    }
+
+    if conn.execute_batch(FTS_SQL).is_err() {
+        return false;
+    }
+
+    let existing_rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))
+        .unwrap_or(0);
+    if existing_rows > 0 {
+        let _ = conn.execute(
+            "INSERT INTO items_fts(rowid, title, subtitle, plain_text, file_paths_json, source_name)
+             SELECT id,
+                    title,
+                    subtitle,
+                    SUBSTR(COALESCE(plain_text, ''), 1, 65536),
+                    SUBSTR(COALESCE(file_paths_json, ''), 1, 16384),
+                    COALESCE(source_name, '')
+             FROM items",
+            [],
+        );
+        if had_old {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;");
+        }
+    }
+    true
+}
+
+fn truncate_utf8_chars(input: &str, max_chars: usize) -> &str {
+    match input.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => &input[..byte_idx],
+        None => input,
+    }
 }
 
 fn map_summary(row: &Row<'_>) -> rusqlite::Result<ItemSummary> {

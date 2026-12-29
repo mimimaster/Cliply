@@ -435,6 +435,20 @@ pub fn poll_pasteboard(
     policy_epoch: u64,
     ignore_next_once: &mut bool,
 ) -> PollOutcome {
+    // Wrap the entire polling turn in an autoreleasepool because `cliply-poller` runs on a
+    // dedicated Rust thread without an NSRunLoop; otherwise autoreleased `NSPasteboard` `NSData`
+    // and `NSString` buffers accumulate indefinitely until thread exit.
+    objc2::rc::autoreleasepool(|_| {
+        poll_pasteboard_inner(last_seen, settings, policy_epoch, ignore_next_once)
+    })
+}
+
+fn poll_pasteboard_inner(
+    last_seen: &mut i64,
+    settings: &AppSettings,
+    policy_epoch: u64,
+    ignore_next_once: &mut bool,
+) -> PollOutcome {
     let pb = NSPasteboard::generalPasteboard();
     let count = pb.changeCount() as i64;
     if count == *last_seen {
@@ -547,21 +561,59 @@ pub fn poll_pasteboard(
                 NSPasteboardTypeHTML,
             )
         };
-        let Some(plain_ns) = pb.stringForType(str_type) else {
-            return PollOutcome::Unchanged;
+        // Check raw UTF-8 byte length BEFORE decoding NSString or copying RTF/HTML so oversized
+        // pastes (> max_item_bytes) are rejected immediately without allocating Rust Strings.
+        let plain = if let Some(raw_str_data) = pb.dataForType(str_type) {
+            let len = raw_str_data.len();
+            if len == 0 {
+                return PollOutcome::Unchanged;
+            }
+            if (len as u64) > max_bytes {
+                return PollOutcome::Rejected(IngestRejectReason::TooLarge);
+            }
+            let bytes = raw_str_data.to_vec();
+            match String::from_utf8(bytes) {
+                Ok(s) => s,
+                Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+            }
+        } else {
+            let Some(plain_ns) = pb.stringForType(str_type) else {
+                return PollOutcome::Unchanged;
+            };
+            // Fast pre-check: UTF-16 code units <= UTF-8 byte length.
+            if (plain_ns.len() as u64) > max_bytes {
+                return PollOutcome::Rejected(IngestRejectReason::TooLarge);
+            }
+            let s = plain_ns.to_string();
+            if s.is_empty() {
+                return PollOutcome::Unchanged;
+            }
+            if (s.len() as u64) > max_bytes {
+                return PollOutcome::Rejected(IngestRejectReason::TooLarge);
+            }
+            s
         };
-        let plain = plain_ns.to_string();
-        if plain.is_empty() {
-            return PollOutcome::Unchanged;
-        }
-        let rtf = pb.dataForType(rtf_type).map(|d| d.to_vec());
-        let html = pb.dataForType(html_type).map(|d| d.to_vec());
-        let total_size = plain.len() as u64
-            + rtf.as_ref().map_or(0, |b| b.len() as u64)
-            + html.as_ref().map_or(0, |b| b.len() as u64);
-        if total_size > max_bytes {
-            return PollOutcome::Rejected(IngestRejectReason::TooLarge);
-        }
+
+        let mut total_size = plain.len() as u64;
+        let rtf = if let Some(d) = pb.dataForType(rtf_type) {
+            let next = total_size.saturating_add(d.len() as u64);
+            if next > max_bytes {
+                return PollOutcome::Rejected(IngestRejectReason::TooLarge);
+            }
+            total_size = next;
+            Some(d.to_vec())
+        } else {
+            None
+        };
+        let html = if let Some(d) = pb.dataForType(html_type) {
+            let next = total_size.saturating_add(d.len() as u64);
+            if next > max_bytes {
+                return PollOutcome::Rejected(IngestRejectReason::TooLarge);
+            }
+            Some(d.to_vec())
+        } else {
+            None
+        };
         CapturePayload::Text { plain, rtf, html }
     };
 
