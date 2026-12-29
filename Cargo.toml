@@ -1,7 +1,8 @@
 [package]
 name = "cliply"
 version = "0.1.0"
-description = "Cliply — ultra-low-memory native macOS clipboard manager built with Rust + CPUI"
+description = "Cliply — ultra-low-memory native macOS & Windows clipboard manager built with Rust + CPUI"
+license = "LicenseRef-MIT-NC"
 edition = "2021"
 rust-version = "1.90"
 
@@ -65,6 +66,24 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
 
 [target.'cfg(target_os = "macos")'.build-dependencies]
 cc = "1"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Dwm",
+  "Win32_Graphics_Gdi",
+  "Win32_System_DataExchange",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Memory",
+  "Win32_System_ProcessStatus",
+  "Win32_System_Registry",
+  "Win32_System_Threading",
+  "Win32_UI_Controls_Dialogs",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
 
 [profile.release]
 codegen-units = 1

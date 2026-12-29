@@ -55,9 +55,9 @@ impl MediaDecodeCounter {
     }
 }
 
-/// Decodes a PNG into an 8-bit RGBA `cpui::Bitmap`, rejecting headers larger than
-/// `4096×4096` before allocating full pixel buffers.
-pub fn decode_png_to_bitmap_bounded(bytes: &[u8]) -> Result<Bitmap, String> {
+/// Decodes a PNG into raw 8-bit RGBA pixels `(width, height, rgba)`, rejecting headers larger
+/// than `4096×4096` before allocating full pixel buffers.
+pub fn decode_png_to_rgba_bounded(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     if bytes.is_empty() {
         return Err("PNG 数据为空".to_string());
     }
@@ -142,6 +142,13 @@ pub fn decode_png_to_bitmap_bounded(bytes: &[u8]) -> Result<Bitmap, String> {
         global_decode_counter().record_full();
     }
 
+    Ok((width, height, rgba))
+}
+
+/// Decodes a PNG into an 8-bit RGBA `cpui::Bitmap`, rejecting headers larger than
+/// `4096×4096` before allocating full pixel buffers.
+pub fn decode_png_to_bitmap_bounded(bytes: &[u8]) -> Result<Bitmap, String> {
+    let (width, height, rgba) = decode_png_to_rgba_bounded(bytes)?;
     Bitmap::from_rgba(width, height, rgba)
         .ok_or_else(|| "解码后 RGBA 数据长度与尺寸不匹配".to_string())
 }

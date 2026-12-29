@@ -139,6 +139,7 @@ impl ManagerState {
         }
         let p = palette_for_style(ui.theme().is_dark(), self.settings_draft.panel_style);
         let composing = !ui.input().preedit.is_empty();
+        #[allow(unused_mut)]
         let mut action = ManagerAction::None;
 
         // Shortcut recording takes priority over tab switching when active.
@@ -291,6 +292,7 @@ impl ManagerState {
         thumbs: &mut BoundedBitmapCache,
         disk_warning: Option<&str>,
     ) -> ManagerAction {
+        #[allow(unused_mut)]
         let mut action = ManagerAction::None;
         let mut thumb_reqs: Vec<i64> = Vec::new();
         let mut need_load_more = false;
@@ -583,7 +585,11 @@ impl ManagerState {
                                             if missing {
                                                 ui.text("已失效").text_sm().text_color(p.danger);
                                             } else if ui
-                                                .button("在 Finder 中显示")
+                                                .button(if cfg!(target_os = "macos") {
+                                                    "在 Finder 中显示"
+                                                } else {
+                                                    "在资源管理器中显示"
+                                                })
                                                 .ghost()
                                                 .small()
                                                 .clicked()
@@ -671,6 +677,7 @@ impl ManagerState {
     }
 
     fn render_storage_tab(&mut self, ui: &mut Ui<'_>, p: InkPalette) -> ManagerAction {
+        #[allow(unused_mut)]
         let mut action = ManagerAction::None;
         let mut dirty = false;
 
@@ -885,6 +892,7 @@ impl ManagerState {
         p: InkPalette,
         ax_trusted: bool,
     ) -> ManagerAction {
+        #[allow(unused_mut)]
         let mut action = ManagerAction::None;
         let mut dirty = false;
 
@@ -906,7 +914,14 @@ impl ManagerState {
                                 let mut style = self.settings_draft.panel_style;
                                 if ui.segmented(&mut style).small().children(|g| {
                                     g.item(PanelStyle::Inkstone, "纯净实色");
-                                    g.item(PanelStyle::LiquidGlass, "macOS 液态玻璃");
+                                    g.item(
+                                        PanelStyle::LiquidGlass,
+                                        if cfg!(target_os = "macos") {
+                                            "macOS 液态玻璃"
+                                        } else {
+                                            "毛玻璃通透"
+                                        },
+                                    );
                                 }) {
                                     self.settings_draft.panel_style = style;
                                     dirty = true;
@@ -964,15 +979,16 @@ impl ManagerState {
                         if ui.switch(&mut self.settings_draft.prefer_plain_text, "默认以纯文本无格式粘贴").changed() {
                             dirty = true;
                         }
-                        if ui.switch(&mut self.settings_draft.launch_at_login, "登录 macOS 时自动启动").changed() {
+                        if ui.switch(&mut self.settings_draft.launch_at_login, "登录系统时自动启动").changed() {
                             dirty = true;
                         }
                     });
 
-                // Accessibility permission block (zero screen recording permission!)
+                // Accessibility permission block on macOS; concise privacy guarantee on Windows.
                 ui.column()
                     .style(Style::column().w_fill().p(14.0).gap(8.0).bg(p.s2).rounded(10.0))
                     .children(|ui| {
+                        #[cfg(target_os = "macos")]
                         ui.row()
                             .style(Style::row().w_fill().items_center().justify_between())
                             .children(|ui| {
@@ -1004,6 +1020,19 @@ impl ManagerState {
                                     });
                                 }
                             });
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            let _ = ax_trusted;
+                            ui.row()
+                                .style(Style::row().items_center().gap(6.0))
+                                .children(|ui| {
+                                    ui.icon(IconName::ShieldCheck)
+                                        .size(15.0)
+                                        .text_color(p.pine);
+                                    ui.text("自动粘贴就绪（无需额外系统权限）")
+                                        .text_color(p.t1);
+                                });
+                        }
                         ui.text("Cliply 纯本地运行、零联网、零屏幕录制权限。")
                             .text_sm()
                             .text_color(p.t3);
