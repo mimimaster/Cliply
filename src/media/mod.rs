@@ -8,10 +8,19 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use cpui::Bitmap;
 use png::{BitDepth, ColorType, Decoder, Encoder, Limits, Transformations};
 
-use crate::contracts::PixelBytes;
+use crate::contracts::{PixelBytes, PREVIEW_MAX_PX};
 
 pub const MAX_BOUNDED_DECODE_DIMENSION: u32 = 4096;
 const MAX_BOUNDED_DECODE_BYTES: usize = 68 * 1024 * 1024;
+
+static GLOBAL_DECODE_COUNTER: MediaDecodeCounter = MediaDecodeCounter {
+    thumb_decodes: AtomicUsize::new(0),
+    full_image_decodes: AtomicUsize::new(0),
+};
+
+pub fn global_decode_counter() -> &'static MediaDecodeCounter {
+    &GLOBAL_DECODE_COUNTER
+}
 
 #[derive(Debug, Default)]
 pub struct MediaDecodeCounter {
@@ -93,25 +102,45 @@ pub fn decode_png_to_bitmap_bounded(bytes: &[u8]) -> Result<Bitmap, String> {
         .next_frame(&mut raw)
         .map_err(|err| format!("解码 PNG 像素失败: {err}"))?;
     let frame_len = out_info.buffer_size().min(raw.len());
-    let frame = raw
-        .get(..frame_len)
-        .ok_or_else(|| "PNG 输出切片越界".to_string())?;
 
     let rgba = match out_info.color_type {
         ColorType::Rgba => {
-            if frame.len() == expected_rgba_len {
-                frame.to_vec()
+            if frame_len == expected_rgba_len {
+                raw.truncate(expected_rgba_len);
+                raw
             } else {
+                let frame = raw
+                    .get(..frame_len)
+                    .ok_or_else(|| "PNG 输出切片越界".to_string())?;
                 compact_rows_rgba(frame, out_info.line_size, width, height)?
             }
         }
-        ColorType::Rgb => expand_rgb_to_rgba(frame, out_info.line_size, width, height)?,
-        ColorType::Grayscale => expand_gray_to_rgba(frame, out_info.line_size, width, height)?,
+        ColorType::Rgb => {
+            let frame = raw
+                .get(..frame_len)
+                .ok_or_else(|| "PNG 输出切片越界".to_string())?;
+            expand_rgb_to_rgba(frame, out_info.line_size, width, height)?
+        }
+        ColorType::Grayscale => {
+            let frame = raw
+                .get(..frame_len)
+                .ok_or_else(|| "PNG 输出切片越界".to_string())?;
+            expand_gray_to_rgba(frame, out_info.line_size, width, height)?
+        }
         ColorType::GrayscaleAlpha => {
+            let frame = raw
+                .get(..frame_len)
+                .ok_or_else(|| "PNG 输出切片越界".to_string())?;
             expand_gray_alpha_to_rgba(frame, out_info.line_size, width, height)?
         }
         other => return Err(format!("不支持的 PNG 颜色类型: {other:?}")),
     };
+
+    if width.max(height) <= PREVIEW_MAX_PX {
+        global_decode_counter().record_thumb();
+    } else {
+        global_decode_counter().record_full();
+    }
 
     Bitmap::from_rgba(width, height, rgba)
         .ok_or_else(|| "解码后 RGBA 数据长度与尺寸不匹配".to_string())

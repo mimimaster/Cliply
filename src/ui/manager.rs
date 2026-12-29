@@ -46,7 +46,8 @@ pub enum ManagerAction {
     RequestAccessibility,
     OpenAccessibilitySettings,
     TogglePause,
-    RequestThumb { id: i64 },
+    RequestThumbs(Vec<i64>),
+    LoadMore,
 }
 
 pub struct ManagerState {
@@ -96,6 +97,9 @@ impl ManagerState {
 
     pub fn apply_page(&mut self, items: Vec<ItemSummary>, total_count: usize, revision: u64) {
         self.items = items;
+        if self.items.is_empty() {
+            self.items.shrink_to_fit();
+        }
         self.total_count = total_count;
         self.last_revision = revision;
         if let Some(sel) = self.selected_id {
@@ -106,6 +110,16 @@ impl ManagerState {
             }
         } else {
             self.selected_id = self.items.first().map(|i| i.id);
+        }
+    }
+
+    pub fn append_page(&mut self, mut more: Vec<ItemSummary>, total_count: usize, revision: u64) {
+        self.total_count = total_count;
+        self.last_revision = revision;
+        for item in more.drain(..) {
+            if !self.items.iter().any(|existing| existing.id == item.id) {
+                self.items.push(item);
+            }
         }
     }
 
@@ -278,7 +292,8 @@ impl ManagerState {
         disk_warning: Option<&str>,
     ) -> ManagerAction {
         let mut action = ManagerAction::None;
-        let mut thumb_req: Option<i64> = None;
+        let mut thumb_reqs: Vec<i64> = Vec::new();
+        let mut need_load_more = false;
 
         // Intercept Up/Down BEFORE the history search `text_input` claims editing keys.
         if ui.input().preedit.is_empty() && !self.items.is_empty() {
@@ -421,13 +436,16 @@ impl ManagerState {
                             let Some(item) = self.items.get(row) else {
                                 return;
                             };
+                            if row + 16 >= self.items.len() && self.items.len() < self.total_count {
+                                need_load_more = true;
+                            }
                             let active = selected_id == Some(item.id);
                             let thumb_bmp = if item.kind == ItemKind::Image {
                                 match thumbs.get((item.id, THUMB_MAX_PX)) {
                                     Some(b) => Some(b),
                                     None => {
-                                        if thumb_req.is_none() && item.thumb_path.is_some() {
-                                            thumb_req = Some(item.id);
+                                        if !thumb_reqs.contains(&item.id) {
+                                            thumb_reqs.push(item.id);
                                         }
                                         None
                                     }
@@ -642,8 +660,11 @@ impl ManagerState {
             });
 
         if matches!(action, ManagerAction::None) {
-            if let Some(id) = thumb_req {
-                return ManagerAction::RequestThumb { id };
+            if need_load_more {
+                return ManagerAction::LoadMore;
+            }
+            if !thumb_reqs.is_empty() {
+                return ManagerAction::RequestThumbs(thumb_reqs);
             }
         }
         action

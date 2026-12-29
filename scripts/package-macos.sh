@@ -78,9 +78,8 @@ with tempfile.TemporaryDirectory() as td:
 PY
 fi
 
-if [[ ! -f "$ROOT/target/release/cliply" ]]; then
-  cargo build --release --locked
-fi
+# Always invoke cargo build so Cargo's incremental check guarantees fresh sources are packaged.
+cargo build --release --locked
 
 BIN="$ROOT/target/release/cliply"
 DIST="$ROOT/dist"
@@ -137,7 +136,8 @@ else
     SIGN_IDENTITY="$IDENTITY"
     codesign --force --deep --options runtime --timestamp --sign "$IDENTITY" "$APP"
   else
-    codesign --force --deep --sign - "$APP"
+    echo "Error: no 'Developer ID Application' signing identity found. Pass --local for ad-hoc local builds." >&2
+    exit 1
   fi
 fi
 

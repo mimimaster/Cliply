@@ -34,9 +34,8 @@ pub enum PickerAction {
     RequestPreview {
         id: i64,
     },
-    RequestThumb {
-        id: i64,
-    },
+    RequestThumbs(Vec<i64>),
+    LoadMore,
     Close,
 }
 
@@ -102,6 +101,9 @@ impl PickerState {
     pub fn apply_page(&mut self, items: Vec<ItemSummary>, total_count: usize, revision: u64) {
         let prev_id = self.selected_id();
         self.items = items;
+        if self.items.is_empty() {
+            self.items.shrink_to_fit();
+        }
         self.total_count = total_count;
         self.last_revision = revision;
         if let Some(pid) = prev_id {
@@ -110,8 +112,20 @@ impl PickerState {
                 return;
             }
         }
+        self.preview_bitmap = None;
+        self.preview_detail = None;
         if self.selected_index >= self.items.len() {
             self.selected_index = self.items.len().saturating_sub(1);
+        }
+    }
+
+    pub fn append_page(&mut self, mut more: Vec<ItemSummary>, total_count: usize, revision: u64) {
+        self.total_count = total_count;
+        self.last_revision = revision;
+        for item in more.drain(..) {
+            if !self.items.iter().any(|existing| existing.id == item.id) {
+                self.items.push(item);
+            }
         }
     }
 
@@ -151,6 +165,7 @@ impl PickerState {
         let composing = !ui.input().preedit.is_empty();
         let mut action = PickerAction::None;
         let mut thumb_requests: Vec<i64> = Vec::new();
+        let mut need_load_more = false;
 
         // Intercept list navigation & shortcut keys BEFORE `text_input` claims `KeySet::EDITING`.
         // Plain typing and active IME composition still pass straight through to the search input.
@@ -245,14 +260,17 @@ impl PickerState {
                     self.preview_bitmap = None;
                     self.preview_detail = None;
                 }
-            } else if is_alt_backspace
-                || is_alt_delete
-                || (self.query.is_empty() && (is_cmd_backspace || is_cmd_delete))
+            } else if self.query.is_empty()
+                && (is_alt_backspace || is_alt_delete || is_cmd_backspace || is_cmd_delete)
             {
                 let _ = ui.take_key(Key::Backspace);
                 let _ = ui.take_key(Key::Delete);
-                if let Some(id) = self.selected_id() {
-                    action = PickerAction::Delete { id };
+                if let Some(item) = self.items.get(self.selected_index) {
+                    if item.pinned {
+                        self.status_hint = Some("置顶记录受保护：请先 ⌘P 取消置顶".to_string());
+                    } else {
+                        action = PickerAction::Delete { id: item.id };
+                    }
                 }
             } else if ui.take_key(Key::Enter) {
                 if let Some(id) = self.selected_id() {
@@ -431,13 +449,16 @@ impl PickerState {
                             let Some(item) = self.items.get(row) else {
                                 return;
                             };
+                            if row + 12 >= count && count < self.total_count {
+                                need_load_more = true;
+                            }
                             let is_selected = row == selected_index;
                             let thumb_bmp = if item.kind == ItemKind::Image {
                                 let key = (item.id, THUMB_MAX_PX);
                                 match thumbs.get(key) {
                                     Some(bmp) => Some(bmp),
                                     None => {
-                                        if item.thumb_path.is_some() {
+                                        if !thumb_requests.contains(&item.id) {
                                             thumb_requests.push(item.id);
                                         }
                                         None
@@ -599,8 +620,11 @@ impl PickerState {
             });
 
         if matches!(action, PickerAction::None) {
-            if let Some(id) = thumb_requests.into_iter().next() {
-                return PickerAction::RequestThumb { id };
+            if need_load_more {
+                return PickerAction::LoadMore;
+            }
+            if !thumb_requests.is_empty() {
+                return PickerAction::RequestThumbs(thumb_requests);
             }
         }
         action

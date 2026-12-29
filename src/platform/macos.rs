@@ -53,6 +53,8 @@ extern "C" {
 
 extern "C" {
     fn cliply_free_buffer(ptr: *mut u8);
+    fn cliply_disable_autofill();
+    fn cliply_release_memory_pressure();
     fn cliply_ax_is_trusted() -> c_int;
     fn cliply_ax_request_trust() -> c_int;
     fn cliply_ax_caret_point(out_x: *mut f64, out_y: *mut f64) -> c_int;
@@ -60,6 +62,14 @@ extern "C" {
     fn cliply_imageio_make_thumbnail(
         bytes: *const u8,
         len: usize,
+        max_px: u32,
+        out_png: *mut *mut u8,
+        out_len: *mut usize,
+        out_w: *mut u32,
+        out_h: *mut u32,
+    ) -> c_int;
+    fn cliply_imageio_make_thumbnail_from_file(
+        path: *const c_char,
         max_px: u32,
         out_png: *mut *mut u8,
         out_len: *mut usize,
@@ -107,6 +117,14 @@ extern "C" {
         enable_glass: c_int,
         corner_radius: f64,
     );
+}
+
+pub fn disable_autofill() {
+    unsafe { cliply_disable_autofill() };
+}
+
+pub fn release_memory_pressure() {
+    unsafe { cliply_release_memory_pressure() };
 }
 
 pub fn set_accessory_activation_policy() {
@@ -271,7 +289,39 @@ pub fn make_thumbnail_png(bytes: &[u8], max_px: u32) -> Result<(Vec<u8>, u32, u3
     Ok((png, out_w, out_h))
 }
 
+pub fn make_thumbnail_png_from_file(
+    path: &Path,
+    max_px: u32,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    let c_path = CString::new(path.to_string_lossy().as_bytes())
+        .map_err(|_| "图片路径含非法字符".to_string())?;
+    let mut out_ptr: *mut u8 = std::ptr::null_mut();
+    let mut out_len: usize = 0;
+    let (mut out_w, mut out_h) = (0u32, 0u32);
+    let rc = unsafe {
+        cliply_imageio_make_thumbnail_from_file(
+            c_path.as_ptr(),
+            max_px,
+            &mut out_ptr,
+            &mut out_len,
+            &mut out_w,
+            &mut out_h,
+        )
+    };
+    if rc != 0 || out_ptr.is_null() || out_len == 0 {
+        if !out_ptr.is_null() {
+            unsafe { cliply_free_buffer(out_ptr) };
+        }
+        return Err("ImageIO file thumbnail generation failed".to_string());
+    }
+    let slice = unsafe { std::slice::from_raw_parts(out_ptr, out_len) };
+    let png = slice.to_vec();
+    unsafe { cliply_free_buffer(out_ptr) };
+    Ok((png, out_w, out_h))
+}
+
 fn convert_to_png(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
+    crate::media::global_decode_counter().record_full();
     let mut out_ptr: *mut u8 = std::ptr::null_mut();
     let mut out_len: usize = 0;
     let (mut out_w, mut out_h) = (0u32, 0u32);
@@ -348,12 +398,8 @@ pub fn poll_pasteboard(
     }
     *last_seen = count;
 
-    // 1. Check pause & ignore-next BEFORE reading any payload bytes.
+    // 1. Check pause & read types BEFORE consuming ignore_next_once or reading payload bytes.
     if settings.paused {
-        return PollOutcome::Rejected(IngestRejectReason::Paused);
-    }
-    if *ignore_next_once {
-        *ignore_next_once = false;
         return PollOutcome::Rejected(IngestRejectReason::Paused);
     }
 
@@ -362,9 +408,15 @@ pub fn poll_pasteboard(
         return PollOutcome::Unchanged;
     }
 
-    // 2. Ignore our own writes by dedicated UTI marker.
+    // 2. Always ignore our own writes BEFORE consuming ignore_next_once, so copying history
+    // inside Cliply never accidentally burns the user's one-shot external ignore shield.
     if types.iter().any(|t| t == SELF_WRITE_UTI) {
         return PollOutcome::Rejected(IngestRejectReason::SelfWrite);
+    }
+
+    if *ignore_next_once {
+        *ignore_next_once = false;
+        return PollOutcome::Rejected(IngestRejectReason::Paused);
     }
 
     // 3. Check ignored source app BEFORE reading payload.
@@ -485,16 +537,37 @@ pub fn poll_pasteboard(
 }
 
 pub fn write_item_to_pasteboard(detail: &ItemDetail, plain_only: bool) -> Result<i64, String> {
-    let pb = NSPasteboard::generalPasteboard();
-    pb.clearContents();
-
-    // Always tag our own writes so the poller never re-ingests them.
-    let self_marker = NSString::from_str(SELF_WRITE_UTI);
-    let self_data = NSData::with_bytes(b"1");
-    pb.setData_forType(Some(&self_data), &self_marker);
-
     match detail.summary.kind {
+        ItemKind::Image => {
+            // Validate & open read-only fd inside native helper BEFORE clearing the pasteboard
+            // so a missing blob never destroys the user's current clipboard contents.
+            let Some(ref blob_path) = detail.image_blob_path else {
+                return Err("图片原件不存在".to_string());
+            };
+            let c_path = CString::new(blob_path.to_string_lossy().as_bytes())
+                .map_err(|_| "图片路径含非法字符".to_string())?;
+            let c_marker =
+                CString::new(SELF_WRITE_UTI).map_err(|_| "内部标记含非法字符".to_string())?;
+            let mut change_count: i64 = 0;
+            let ok = unsafe {
+                cliply_write_lazy_image_to_pasteboard(
+                    c_path.as_ptr(),
+                    c_marker.as_ptr(),
+                    &mut change_count,
+                )
+            };
+            if ok == 0 {
+                return Err("延迟写入剪贴板图片失败（原件可能已移除）".to_string());
+            }
+            Ok(change_count)
+        }
         ItemKind::Text | ItemKind::Link => {
+            let pb = NSPasteboard::generalPasteboard();
+            pb.clearContents();
+            let self_marker = NSString::from_str(SELF_WRITE_UTI);
+            let self_data = NSData::with_bytes(b"1");
+            pb.setData_forType(Some(&self_data), &self_marker);
+
             let text = detail.text.as_deref().unwrap_or("");
             let str_type = unsafe { NSPasteboardTypeString };
             let ns_text = NSString::from_str(text);
@@ -513,29 +586,18 @@ pub fn write_item_to_pasteboard(detail: &ItemDetail, plain_only: bool) -> Result
                     pb.setData_forType(Some(&data), html_type);
                 }
             }
-        }
-        ItemKind::Image => {
-            let Some(ref blob_path) = detail.image_blob_path else {
-                return Err("图片原件不存在".to_string());
-            };
-            let c_path = CString::new(blob_path.to_string_lossy().as_bytes())
-                .map_err(|_| "图片路径含非法字符".to_string())?;
-            let c_marker =
-                CString::new(SELF_WRITE_UTI).map_err(|_| "内部标记含非法字符".to_string())?;
-            let mut change_count: i64 = 0;
-            let ok = unsafe {
-                cliply_write_lazy_image_to_pasteboard(
-                    c_path.as_ptr(),
-                    c_marker.as_ptr(),
-                    &mut change_count,
-                )
-            };
-            if ok == 0 {
-                return Err("延迟写入剪贴板图片失败".to_string());
-            }
-            return Ok(change_count);
+            Ok(pb.changeCount() as i64)
         }
         ItemKind::File => {
+            if detail.file_paths.is_empty() {
+                return Err("文件路径列表为空".to_string());
+            }
+            let pb = NSPasteboard::generalPasteboard();
+            pb.clearContents();
+            let self_marker = NSString::from_str(SELF_WRITE_UTI);
+            let self_data = NSData::with_bytes(b"1");
+            pb.setData_forType(Some(&self_data), &self_marker);
+
             if plain_only {
                 let joined = detail.file_paths.join("\n");
                 let str_type = unsafe { NSPasteboardTypeString };
@@ -562,10 +624,9 @@ pub fn write_item_to_pasteboard(detail: &ItemDetail, plain_only: bool) -> Result
                 let marker_data = NSData::with_bytes(b"1");
                 pb.setData_forType(Some(&marker_data), &marker);
             }
+            Ok(pb.changeCount() as i64)
         }
     }
-
-    Ok(pb.changeCount() as i64)
 }
 
 pub fn save_png_dialog(default_name: &str) -> Option<String> {

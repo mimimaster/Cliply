@@ -39,7 +39,9 @@ impl ClipboardStore {
         let blobs = BlobStore::open(data_dir)?;
         let _ = blobs.cleanup_tmp()?;
 
-        let db = ClipboardDb::open(&data_dir.join("cliply.db"))?;
+        let db = ClipboardDb::open(&data_dir.join("cliply.db"), &blobs)?;
+        // Self-heal orphan files left by any previous crash so they never starve disk quota.
+        let _ = db.gc_orphans(&blobs);
 
         Ok(Self {
             data_dir: data_dir.to_path_buf(),
@@ -165,7 +167,7 @@ impl ClipboardStore {
             ref settings,
             ..
         } = *inner;
-        db.ingest(&snapshot, settings, blobs)
+        db.ingest(snapshot, settings, blobs)
     }
 
     pub fn query(&self, req: &QueryRequest) -> Result<QueryPage, String> {
@@ -175,6 +177,15 @@ impl ClipboardStore {
     pub fn detail(&self, id: i64) -> Result<Option<ItemDetail>, String> {
         let inner = self.lock_inner();
         inner.db.get_detail(id, &inner.blobs)
+    }
+
+    pub fn detail_preview(&self, id: i64) -> Result<Option<ItemDetail>, String> {
+        let inner = self.lock_inner();
+        inner.db.get_detail_preview(id, &inner.blobs)
+    }
+
+    pub fn shrink_memory(&self) {
+        self.lock_inner().db.shrink_memory();
     }
 
     pub fn touch_item(&self, id: i64) -> Result<bool, String> {
@@ -201,6 +212,9 @@ impl ClipboardStore {
 
     pub fn clear_at(&self, scope: ClearScope, at_ms: i64) -> Result<usize, String> {
         let mut inner = self.lock_inner();
+        // Advance policy_epoch atomically under the store lock so any in-flight clipboard snapshot
+        // captured before this clear is rejected as StalePolicy and cannot resurrect deleted history.
+        self.policy_epoch.fetch_add(1, Ordering::SeqCst);
         let StoreInner {
             ref mut db,
             ref blobs,
@@ -211,7 +225,7 @@ impl ClipboardStore {
 
     pub fn stats(&self) -> Result<StorageStats, String> {
         let inner = self.lock_inner();
-        inner.db.stats(&inner.blobs)
+        inner.db.stats()
     }
 
     pub fn estimate_eviction(
@@ -231,13 +245,9 @@ impl ClipboardStore {
         at_ms: i64,
     ) -> Result<usize, String> {
         let inner = self.lock_inner();
-        inner.db.estimate_eviction_count(
-            max_items,
-            retention_days,
-            max_disk_mb,
-            &inner.blobs,
-            at_ms,
-        )
+        inner
+            .db
+            .estimate_eviction_count(max_items, retention_days, max_disk_mb, at_ms)
     }
 
     pub fn purge_thumbs(&self) -> Result<u64, String> {

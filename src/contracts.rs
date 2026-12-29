@@ -4,9 +4,9 @@ use std::path::PathBuf;
 
 pub const APP_ID: &str = "app.cliply.desktop";
 pub const SELF_WRITE_UTI: &str = "app.cliply.self-write";
-pub const THUMB_MAX_PX: u32 = 192;
-pub const PREVIEW_MAX_PX: u32 = 720;
-pub const IMAGE_MEMORY_CACHE_BUDGET_BYTES: usize = 8 * 1024 * 1024;
+pub const THUMB_MAX_PX: u32 = 96;
+pub const PREVIEW_MAX_PX: u32 = 512;
+pub const IMAGE_MEMORY_CACHE_BUDGET_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_IMAGE_DIMENSION: u32 = 16_384;
 pub const DEFAULT_POLL_INTERVAL_MS: u64 = 300;
 pub const DEFAULT_MAX_ITEMS: usize = 500;

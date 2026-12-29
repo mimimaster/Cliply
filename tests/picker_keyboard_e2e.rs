@@ -92,36 +92,37 @@ fn picker_arrows_enter_filter_and_space_work_while_search_input_autofocused() {
     assert_eq!(app.picker.selected_index, 1);
 
     // Space when query is empty toggles preview.
+    app.actions.clear();
     ctx.input.push_key(Key::Space);
     ctx.frame(&mut target, &mut app);
     assert!(app.picker.show_preview);
-    assert!(matches!(
-        app.actions.last(),
-        Some(PickerAction::RequestPreview { id: 20 })
-    ));
+    assert!(app
+        .actions
+        .iter()
+        .any(|a| matches!(a, PickerAction::RequestPreview { id: 20 })));
     app.actions.clear();
 
     // Enter triggers Paste on selected item 20.
     ctx.input.push_key(Key::Enter);
     ctx.frame(&mut target, &mut app);
-    assert!(matches!(
-        app.actions.as_slice(),
-        [PickerAction::Paste {
+    assert!(app.actions.iter().any(|a| matches!(
+        a,
+        PickerAction::Paste {
             id: 20,
             plain_only: false,
             force_copy_only: false
-        }]
-    ));
+        }
+    )));
     app.actions.clear();
 
     // Cmd+Right cycles filter All -> Text.
     ctx.input.push_shortcut(Shortcut::command(Key::Right));
     ctx.frame(&mut target, &mut app);
     assert_eq!(app.picker.filter, FilterKind::Text);
-    assert!(matches!(
-        app.actions.as_slice(),
-        [PickerAction::QueryChanged]
-    ));
+    assert!(app
+        .actions
+        .iter()
+        .any(|a| matches!(a, PickerAction::QueryChanged)));
     app.actions.clear();
 
     // When query is non-empty, Space must NOT toggle preview (goes to search box).
@@ -130,4 +131,47 @@ fn picker_arrows_enter_filter_and_space_work_while_search_input_autofocused() {
     ctx.input.push_key(Key::Space);
     ctx.frame(&mut target, &mut app);
     assert_eq!(app.picker.show_preview, prev_preview);
+
+    // When query is non-empty, Option+Backspace must NOT emit Delete (keeps word-deletion editing).
+    app.actions.clear();
+    ctx.input.push_shortcut(Shortcut::new(Key::Backspace).alt());
+    ctx.frame(&mut target, &mut app);
+    assert!(
+        !app.actions
+            .iter()
+            .any(|a| matches!(a, PickerAction::Delete { .. })),
+        "Option+Backspace must never delete clipboard history while search query is non-empty"
+    );
+
+    // When query is empty and selected item is pinned, Cmd+Backspace must protect it instead of deleting.
+    app.picker.query.clear();
+    app.picker.filter = FilterKind::All;
+    app.picker.items[0].pinned = true;
+    app.picker.selected_index = 0;
+    app.actions.clear();
+    ctx.input.push_shortcut(Shortcut::command(Key::Backspace));
+    ctx.frame(&mut target, &mut app);
+    assert!(
+        !app.actions
+            .iter()
+            .any(|a| matches!(a, PickerAction::Delete { .. })),
+        "Pinned item must be protected from quick keyboard deletion"
+    );
+    assert!(app.picker.status_hint.is_some());
+
+    // Image item with `thumb_path: None` (after thumb purge) must still request thumbnail rebuild.
+    app.actions.clear();
+    ctx.frame(&mut target, &mut app);
+    assert!(
+        app.actions
+            .iter()
+            .any(|a| matches!(a, PickerAction::RequestThumbs(ids) if ids.contains(&10))),
+        "Image rows without thumb_path must still trigger on-demand thumbnail rebuild"
+    );
+
+    // Clearing list via apply_page must drop preview state immediately.
+    app.picker.show_preview = true;
+    app.picker.apply_page(Vec::new(), 0, 2);
+    assert!(app.picker.preview_bitmap.is_none());
+    assert!(app.picker.preview_detail.is_none());
 }

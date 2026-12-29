@@ -7,7 +7,8 @@ use cliply::contracts::{
     SourceApp, THUMB_MAX_PX,
 };
 use cliply::media::{
-    decode_png_to_bitmap_bounded, make_thumb_png_from_rgba, BoundedBitmapCache, MediaDecodeCounter,
+    decode_png_to_bitmap_bounded, global_decode_counter, make_thumb_png_from_rgba,
+    BoundedBitmapCache,
 };
 use cliply::platform::process_footprint_bytes;
 use cliply::storage::ClipboardStore;
@@ -168,32 +169,45 @@ fn v1_synthetic_200_images_and_1000_texts_perf_and_memory() {
     let q_p95 = percentile_ms(&mut query_ms.clone(), 0.95);
     let q_max = query_ms.iter().copied().fold(0.0f64, f64::max);
 
-    // 4. Populate bounded thumbnail cache (must stay <= 8 MiB and decode 0 full images)
-    let counter = MediaDecodeCounter::default();
+    // 4. Populate bounded thumbnail cache using the REAL global decode counter
+    let counter = global_decode_counter();
+    counter.reset();
     let mut cache = BoundedBitmapCache::default();
     let gen = cache.generation();
     for id in first_image_ids.iter().take(200) {
-        let detail = store.detail(*id).unwrap().unwrap();
+        let detail = store.detail_preview(*id).unwrap().unwrap();
         let thumb_rel = detail.summary.thumb_path.expect("thumb present");
         let thumb_bytes = store.read_thumb_bytes(&thumb_rel).expect("read thumb");
         let bmp = decode_png_to_bitmap_bounded(&thumb_bytes).expect("decode thumb");
-        counter.record_thumb();
         cache.insert_if_current(gen, (*id, THUMB_MAX_PX), bmp);
         assert!(cache.used_bytes() <= cliply::contracts::IMAGE_MEMORY_CACHE_BUDGET_BYTES);
     }
+    assert_eq!(counter.thumb_decodes(), 200);
     assert_eq!(counter.full_image_decodes(), 0);
     let fp_with_cache = process_footprint_bytes().unwrap_or(0);
 
-    // 5. Simulate window close -> reset generation & clear all cached bitmaps
+    // Measure O(1) stats latency across 50 iterations (no directory traversal!)
+    let mut stats_us = Vec::with_capacity(50);
+    let mut stats = store.stats().expect("stats");
+    for _ in 0..50 {
+        let t0 = Instant::now();
+        stats = store.stats().expect("stats");
+        stats_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+    }
+    let stats_p50_us = percentile_ms(&mut stats_us.clone(), 0.50);
+    let stats_p95_us = percentile_ms(&mut stats_us.clone(), 0.95);
+
+    // 5. Simulate window close -> reset generation, shrink SQLite & hint malloc zones
     cache.reset_generation();
+    store.shrink_memory();
+    cliply::platform::release_memory_pressure();
     assert_eq!(cache.used_bytes(), 0);
     assert_eq!(cache.len(), 0);
     std::thread::sleep(Duration::from_millis(200));
     let fp_after_clear = process_footprint_bytes().unwrap_or(0);
 
-    let stats = store.stats().expect("stats");
     println!(
-        "STATS total={} images={} texts={} blobs={:.2}MiB thumbs={:.2}MiB db={:.2}MiB",
+        "STATS total={} images={} texts={} blobs={:.2}MiB thumbs={:.2}MiB db={:.2}MiB (stats p50={stats_p50_us:.1}us p95={stats_p95_us:.1}us)",
         stats.total_items,
         stats.image_items,
         stats.text_items,

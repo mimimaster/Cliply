@@ -42,6 +42,16 @@ impl PlatformTray {
     }
 }
 
+pub fn disable_autofill() {
+    #[cfg(target_os = "macos")]
+    macos::disable_autofill();
+}
+
+pub fn release_memory_pressure() {
+    #[cfg(target_os = "macos")]
+    macos::release_memory_pressure();
+}
+
 pub fn set_dockless_background_mode() {
     #[cfg(target_os = "macos")]
     macos::set_accessory_activation_policy();
@@ -202,6 +212,21 @@ pub fn make_thumbnail_png(bytes: &[u8], max_px: u32) -> Result<(Vec<u8>, u32, u3
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (bytes, max_px);
+        Err("ImageIO unavailable".to_string())
+    }
+}
+
+pub fn make_thumbnail_png_from_file(
+    path: &Path,
+    max_px: u32,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::make_thumbnail_png_from_file(path, max_px)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (path, max_px);
         Err("ImageIO unavailable".to_string())
     }
 }

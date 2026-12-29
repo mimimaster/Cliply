@@ -369,17 +369,19 @@ fn quota_single_limit_count_eviction_disk_eviction_and_all_pinned_block() {
             .unwrap();
         match out {
             IngestOutcome::Inserted { evicted, .. } => {
-                if i >= 20 {
-                    assert!(evicted >= 1, "expected eviction at item {i}");
+                // `max_items = 20` caps UNPINNED items only; pinned item #1 does not consume quota.
+                if i > 20 {
+                    assert!(evicted >= 1, "expected eviction at unpinned item {i}");
                 }
             }
             other => panic!("unexpected {other:?}"),
         }
     }
     let stats = store.stats().unwrap();
-    assert_eq!(stats.total_items, 20);
+    assert_eq!(stats.total_items, 21);
+    assert_eq!(stats.pinned_items, 1);
     assert!(store.detail(pinned_id).unwrap().is_some());
-    // Verify "entry-1" specifically was evicted while "entry-22" exists
+    // Verify "entry-1" & "entry-2" were evicted while "entry-3".."entry-22" survive
     let surviving_titles: Vec<String> = store
         .query(&QueryRequest {
             request_id: 2,
@@ -395,8 +397,7 @@ fn quota_single_limit_count_eviction_disk_eviction_and_all_pinned_block() {
         .collect();
     assert!(!surviving_titles.iter().any(|t| t == "entry-1"));
     assert!(!surviving_titles.iter().any(|t| t == "entry-2"));
-    assert!(!surviving_titles.iter().any(|t| t == "entry-3"));
-    assert!(surviving_titles.iter().any(|t| t == "entry-4"));
+    assert!(surviving_titles.iter().any(|t| t == "entry-3"));
     assert!(surviving_titles.iter().any(|t| t == "entry-22"));
 
     // Disk quota eviction + all-pinned block
@@ -557,7 +558,8 @@ fn clear_scopes_purge_thumbs_and_gc_orphans() {
     assert!(store.detail(id_60m).unwrap().is_some());
     assert!(store.detail(pinned_recent).unwrap().is_some());
 
-    // Add an image + thumb to test purge_thumbs and gc_orphans
+    // Add an image + thumb to test purge_thumbs and gc_orphans (use fresh epoch after clear)
+    let epoch = store.policy_epoch();
     let img_png = make_solid_png(32, 32, [100, 150, 200, 255]);
     let thumb_png = make_solid_png(16, 16, [100, 150, 200, 255]);
     let img_id = match store
@@ -751,10 +753,10 @@ fn estimate_eviction_accuracy() {
             .unwrap();
     }
 
-    // Total = 29 (1 pinned + 3 expired + 25 fresh). With retention=30, max_items=20:
-    // 3 expired removed -> 26 remaining -> 6 oldest fresh unpinned removed -> 9 total evicted!
+    // Total = 29 (1 pinned + 3 expired + 25 fresh unpinned). With retention=30, max_items=20 (unpinned cap):
+    // 3 expired removed -> 25 unpinned remaining -> 5 oldest fresh unpinned removed -> 8 total evicted!
     let estimate = store.estimate_eviction_at(20, 30, 1024, now).unwrap();
-    assert_eq!(estimate, 9);
+    assert_eq!(estimate, 8);
 }
 
 #[test]
@@ -763,23 +765,25 @@ fn bitmap_cache_budget_generation_and_media_helpers() {
     assert_eq!(cache.budget_bytes(), IMAGE_MEMORY_CACHE_BUDGET_BYTES);
     let gen0 = cache.generation();
 
-    // Each 1024x1024 RGBA bitmap = 4 MiB; inserting 3 must evict the LRU entry
-    let b1 = Bitmap::from_rgba(1024, 1024, vec![1u8; 1024 * 1024 * 4]).unwrap();
-    let b2 = Bitmap::from_rgba(1024, 1024, vec![2u8; 1024 * 1024 * 4]).unwrap();
-    let b3 = Bitmap::from_rgba(1024, 1024, vec![3u8; 1024 * 1024 * 4]).unwrap();
+    // Each 512x512 RGBA bitmap = 1 MiB; inserting 3 into the 2 MiB cache must evict the LRU entry
+    let b1 = Bitmap::from_rgba(512, 512, vec![1u8; 512 * 512 * 4]).unwrap();
+    let b2 = Bitmap::from_rgba(512, 512, vec![2u8; 512 * 512 * 4]).unwrap();
+    let b3 = Bitmap::from_rgba(512, 512, vec![3u8; 512 * 512 * 4]).unwrap();
+    let oversized = Bitmap::from_rgba(1024, 1024, vec![4u8; 1024 * 1024 * 4]).unwrap();
+    assert!(!cache.insert_if_current(gen0, (0, 1024), oversized));
 
-    assert!(cache.insert_if_current(gen0, (1, 1024), b1));
-    assert!(cache.insert_if_current(gen0, (2, 1024), b2));
-    assert_eq!(cache.used_bytes(), 8 * 1024 * 1024);
+    assert!(cache.insert_if_current(gen0, (1, 512), b1));
+    assert!(cache.insert_if_current(gen0, (2, 512), b2));
+    assert_eq!(cache.used_bytes(), 2 * 1024 * 1024);
     assert_eq!(cache.len(), 2);
 
     // Touch key 1 so key 2 becomes LRU
-    assert!(cache.get((1, 1024)).is_some());
-    assert!(cache.insert_if_current(gen0, (3, 1024), b3));
+    assert!(cache.get((1, 512)).is_some());
+    assert!(cache.insert_if_current(gen0, (3, 512), b3));
     assert!(cache.used_bytes() <= IMAGE_MEMORY_CACHE_BUDGET_BYTES);
-    assert!(cache.get((1, 1024)).is_some());
-    assert!(cache.get((2, 1024)).is_none());
-    assert!(cache.get((3, 1024)).is_some());
+    assert!(cache.get((1, 512)).is_some());
+    assert!(cache.get((2, 512)).is_none());
+    assert!(cache.get((3, 512)).is_some());
 
     // Reset generation clears cache and rejects late results from old generation
     let gen1 = cache.reset_generation();
@@ -795,12 +799,12 @@ fn bitmap_cache_budget_generation_and_media_helpers() {
     let src_rgba = vec![200u8; 384 * 192 * 4];
     let (dw, dh, scaled) =
         downsample_rgba_nearest_or_box(&src_rgba, 384, 192, THUMB_MAX_PX).unwrap();
-    assert_eq!((dw, dh), (192, 96));
-    assert_eq!(scaled.len(), (192 * 96 * 4) as usize);
+    assert_eq!((dw, dh), (96, 48));
+    assert_eq!(scaled.len(), (96 * 48 * 4) as usize);
 
     let thumb_bytes = make_thumb_png_from_rgba(384, 192, &src_rgba, THUMB_MAX_PX).unwrap();
     let decoded = decode_png_to_bitmap_bounded(&thumb_bytes).unwrap();
-    assert_eq!(decoded.size(), (192, 96));
+    assert_eq!(decoded.size(), (96, 48));
 
     // Reject oversized header (5000x5000) without allocating huge pixel buffers
     let mut big_header_png = Vec::new();
@@ -820,4 +824,102 @@ fn bitmap_cache_budget_generation_and_media_helpers() {
     let store = ClipboardStore::open(tmp.path()).unwrap();
     let _ = query_all(&store, "", FilterKind::All);
     assert_eq!(counter.full_image_decodes(), 0);
+}
+
+#[test]
+fn startup_orphan_gc_clear_epoch_dedup_clock_skew_and_preview_detail() {
+    let tmp = TempDir::new("self-heal-and-races");
+    {
+        let store = ClipboardStore::open(tmp.path()).unwrap();
+        let cfg = AppSettings {
+            max_disk_mb: 32,
+            ..Default::default()
+        };
+        store.update_settings(cfg).unwrap();
+    }
+    // Simulate a 33 MiB orphan file left behind after a crash: reopening must self-heal it.
+    let orphan = tmp.path().join("blobs").join("crashed-orphan.png");
+    fs::File::create(&orphan)
+        .unwrap()
+        .set_len(33 * 1024 * 1024)
+        .unwrap();
+    assert!(orphan.exists());
+
+    let store = ClipboardStore::open(tmp.path()).unwrap();
+    assert!(!orphan.exists(), "startup open must clean orphan blobs");
+
+    let epoch0 = store.policy_epoch();
+    let id = match store
+        .ingest(
+            text_snapshot(
+                "rich-entry",
+                Some(b"{\\rtf1 hello}".to_vec()),
+                Some(b"<b>hello</b>".to_vec()),
+                5_000,
+                epoch0,
+            ),
+            epoch0,
+        )
+        .unwrap()
+    {
+        IngestOutcome::Inserted { id, .. } => id,
+        other => panic!("expected insert after self-heal, got {other:?}"),
+    };
+
+    // Preview detail must skip reading RTF/HTML blobs from disk; full detail loads them.
+    let preview = store.detail_preview(id).unwrap().unwrap();
+    assert!(preview.rtf_bytes.is_none());
+    assert!(preview.html_bytes.is_none());
+    let full = store.detail(id).unwrap().unwrap();
+    assert!(full.rtf_bytes.is_some());
+    assert!(full.html_bytes.is_some());
+
+    // Dedup with an older clock timestamp must never move last_used_at_ms backwards.
+    let out = store
+        .ingest(
+            text_snapshot(
+                "rich-entry",
+                Some(b"{\\rtf1 hello}".to_vec()),
+                Some(b"<b>hello</b>".to_vec()),
+                1_000,
+                epoch0,
+            ),
+            epoch0,
+        )
+        .unwrap();
+    assert!(matches!(out, IngestOutcome::Deduplicated { .. }));
+    assert_eq!(
+        store
+            .detail_preview(id)
+            .unwrap()
+            .unwrap()
+            .summary
+            .last_used_at_ms,
+        5_000
+    );
+
+    // An in-flight snapshot captured BEFORE clear must be rejected as StalePolicy after clear.
+    let inflight_epoch = store.policy_epoch();
+    let inflight = text_snapshot("captured-before-clear", None, None, 6_000, inflight_epoch);
+    assert_eq!(store.clear(ClearScope::AllUnpinned).unwrap(), 1);
+    let late = store.ingest(inflight, inflight_epoch).unwrap();
+    assert!(matches!(
+        late,
+        IngestOutcome::Rejected {
+            reason: IngestRejectReason::StalePolicy
+        }
+    ));
+    assert_eq!(store.stats().unwrap().total_items, 0);
+
+    // New copy captured AFTER clear with fresh policy_epoch still ingests normally.
+    let fresh_epoch = store.policy_epoch();
+    assert!(matches!(
+        store
+            .ingest(
+                text_snapshot("fresh-after-clear", None, None, 7_000, fresh_epoch),
+                fresh_epoch
+            )
+            .unwrap(),
+        IngestOutcome::Inserted { .. }
+    ));
 }

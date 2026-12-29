@@ -6,9 +6,31 @@
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <objc/runtime.h>
+#include <fcntl.h>
+#include <malloc/malloc.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+/// Disables macOS heuristic AutoFill for this process only (does NOT modify user global defaults),
+/// preventing macOS 14–26 from spawning the 12+ MiB companion "AutoFill (Cliply)" XPC process
+/// whenever the clipboard search input receives focus.
+void cliply_disable_autofill(void) {
+    @autoreleasepool {
+        [[NSUserDefaults standardUserDefaults] registerDefaults:@{
+            @"NSAutoFillHeuristicControllerEnabled" : @NO,
+            @"NSAutoFillRequiresTextContentTypeForOneTimeCodeOnMac" : @YES,
+        }];
+    }
+}
+
+/// Hints macOS malloc zones to return free empty pages (`MALLOC_SMALL (empty)`, etc.) back to the OS.
+void cliply_release_memory_pressure(void) {
+    malloc_zone_pressure_relief(NULL, 0);
+}
 
 static void cliply_write_str(char *buf, size_t cap, NSString *str) {
     if (!buf || cap == 0) {
@@ -172,6 +194,51 @@ int cliply_imageio_make_thumbnail(
         NSDictionary *srcOpts = @{(__bridge id)kCGImageSourceShouldCache : @NO};
         CGImageSourceRef src = CGImageSourceCreateWithData(cfData, (__bridge CFDictionaryRef)srcOpts);
         CFRelease(cfData);
+        if (!src) {
+            return -1;
+        }
+        NSDictionary *thumbOpts = @{
+            (__bridge id)kCGImageSourceCreateThumbnailFromImageAlways : @YES,
+            (__bridge id)kCGImageSourceCreateThumbnailWithTransform : @YES,
+            (__bridge id)kCGImageSourceShouldCacheImmediately : @NO,
+            (__bridge id)kCGImageSourceShouldCache : @NO,
+            (__bridge id)kCGImageSourceThumbnailMaxPixelSize : @(max_px),
+        };
+        CGImageRef thumb = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)thumbOpts);
+        CFRelease(src);
+        if (!thumb) {
+            return -1;
+        }
+        int rc = cliply_cgimage_to_png(thumb, out_png, out_len, out_w, out_h);
+        CGImageRelease(thumb);
+        return rc;
+    }
+}
+
+/// Downsamples an image file directly from disk via `CGImageSourceCreateWithURL`, avoiding
+/// loading the entire full-resolution compressed PNG file into Rust heap memory.
+int cliply_imageio_make_thumbnail_from_file(
+    const char *path,
+    uint32_t max_px,
+    uint8_t **out_png,
+    size_t *out_len,
+    uint32_t *out_w,
+    uint32_t *out_h
+) {
+    if (!path || path[0] == '\0' || max_px == 0 || !out_png || !out_len) {
+        return -1;
+    }
+    @autoreleasepool {
+        NSString *nsPath = [NSString stringWithUTF8String:path];
+        if (!nsPath) {
+            return -1;
+        }
+        NSURL *url = [NSURL fileURLWithPath:nsPath];
+        if (!url) {
+            return -1;
+        }
+        NSDictionary *srcOpts = @{(__bridge id)kCGImageSourceShouldCache : @NO};
+        CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, (__bridge CFDictionaryRef)srcOpts);
         if (!src) {
             return -1;
         }
@@ -417,24 +484,68 @@ void cliply_clamp_picker_origin(
     }
 }
 
-/// Lazy pasteboard image provider that holds ONLY the disk path to the PNG blob.
-/// Image bytes are read (and TIFF encoded only if requested by legacy apps) on demand
-/// inside an autorelease pool, preventing large images from sitting in RAM on copy.
+/// Lazy pasteboard image provider that holds a read-only file descriptor (`blobFd`) to the PNG blob.
+/// Holding an open read-only fd keeps RAM at ~0 bytes while guaranteeing POSIX delivery even if
+/// the user clears clipboard history (unlinking the path) before the first paste occurs.
 @interface CliplyLazyImageProvider : NSObject <NSPasteboardItemDataProvider>
 @property (nonatomic, copy) NSString *blobPath;
+@property (nonatomic, assign) int blobFd;
 @end
 
 static CliplyLazyImageProvider *g_active_lazy_provider = nil;
 
 @implementation CliplyLazyImageProvider
 
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _blobFd = -1;
+    }
+    return self;
+}
+
+- (void)closeFd {
+    @synchronized(self) {
+        if (_blobFd >= 0) {
+            close(_blobFd);
+            _blobFd = -1;
+        }
+    }
+}
+
+- (void)dealloc {
+    [self closeFd];
+}
+
+- (NSData *)mappedBlobData {
+    int fd = -1;
+    @synchronized(self) {
+        fd = _blobFd;
+    }
+    if (fd >= 0) {
+        struct stat st;
+        if (fstat(fd, &st) == 0 && st.st_size > 0) {
+            size_t size = (size_t)st.st_size;
+            void *mapped = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+            if (mapped != MAP_FAILED) {
+                return [[NSData alloc] initWithBytesNoCopy:mapped
+                                                    length:size
+                                               deallocator:^(void *bytes, NSUInteger length) {
+                                                   munmap(bytes, length);
+                                               }];
+            }
+        }
+    }
+    if (self.blobPath) {
+        return [NSData dataWithContentsOfFile:self.blobPath options:NSDataReadingMappedIfSafe error:nil];
+    }
+    return nil;
+}
+
 - (void)pasteboard:(NSPasteboard *)pasteboard item:(NSPasteboardItem *)item provideDataForType:(NSPasteboardType)type {
     (void)pasteboard;
     @autoreleasepool {
-        if (!self.blobPath) {
-            return;
-        }
-        NSData *pngData = [NSData dataWithContentsOfFile:self.blobPath options:NSDataReadingMappedIfSafe error:nil];
+        NSData *pngData = [self mappedBlobData];
         if (!pngData || pngData.length == 0) {
             return;
         }
@@ -470,6 +581,7 @@ static CliplyLazyImageProvider *g_active_lazy_provider = nil;
 
 - (void)pasteboardFinishedWithDataProvider:(NSPasteboard *)pasteboard {
     (void)pasteboard;
+    [self closeFd];
     if (g_active_lazy_provider == self) {
         g_active_lazy_provider = nil;
     }
@@ -478,7 +590,8 @@ static CliplyLazyImageProvider *g_active_lazy_provider = nil;
 @end
 
 /// Publishes an image blob path to the general pasteboard lazily via
-/// `NSPasteboardItemDataProvider`. Returns 1 on success, 0 on failure.
+/// `NSPasteboardItemDataProvider`. Opens a read-only fd BEFORE clearing the pasteboard so
+/// missing files never clobber the user's current clipboard, and unlinking history never breaks paste.
 int cliply_write_lazy_image_to_pasteboard(
     const char *blob_path,
     const char *self_marker_uti,
@@ -490,14 +603,25 @@ int cliply_write_lazy_image_to_pasteboard(
     @autoreleasepool {
         NSString *nsPath = [NSString stringWithUTF8String:blob_path];
         NSString *markerType = [NSString stringWithUTF8String:self_marker_uti];
-        if (!nsPath || !markerType || ![[NSFileManager defaultManager] fileExistsAtPath:nsPath]) {
+        if (!nsPath || !markerType) {
             return 0;
         }
+        int fd = open(blob_path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            return 0;
+        }
+        struct stat st;
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+            close(fd);
+            return 0;
+        }
+
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
         [pb clearContents];
 
         CliplyLazyImageProvider *provider = [[CliplyLazyImageProvider alloc] init];
         provider.blobPath = nsPath;
+        provider.blobFd = fd;
         g_active_lazy_provider = provider;
 
         NSPasteboardItem *item = [[NSPasteboardItem alloc] init];
@@ -506,6 +630,7 @@ int cliply_write_lazy_image_to_pasteboard(
 
         BOOL ok = [pb writeObjects:@[item]];
         if (!ok) {
+            [provider closeFd];
             if (g_active_lazy_provider == provider) {
                 g_active_lazy_provider = nil;
             }
