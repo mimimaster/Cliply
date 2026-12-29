@@ -128,11 +128,13 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
+SIGN_IDENTITY=""
 if [[ "$LOCAL_ONLY" -eq 1 ]]; then
   codesign --force --deep --sign - "$APP"
 else
   IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -n 1 || true)"
   if [[ -n "$IDENTITY" ]]; then
+    SIGN_IDENTITY="$IDENTITY"
     codesign --force --deep --options runtime --timestamp --sign "$IDENTITY" "$APP"
   else
     codesign --force --deep --sign - "$APP"
@@ -144,5 +146,8 @@ trap 'rm -rf "$STAGE"' EXIT
 cp -R "$APP" "$STAGE/"
 ln -s /Applications "$STAGE/Applications"
 hdiutil create -volname "Cliply" -srcfolder "$STAGE" -ov -format UDZO "$DMG" -quiet
+if [[ -n "$SIGN_IDENTITY" ]]; then
+  codesign --force --sign "$SIGN_IDENTITY" --timestamp "$DMG"
+fi
 echo "Packaged: $APP"
 echo "Packaged: $DMG"

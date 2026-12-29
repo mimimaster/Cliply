@@ -1,5 +1,7 @@
 use cpui::{Color, Theme};
 
+use crate::contracts::PanelStyle;
+
 /// Inkstone surface palette aligned with `inkstone-kit/packages/tokens/src/tokens.json`.
 /// Regions separate strictly by stepped surface fills and subtle wash opacity —
 /// zero nested cards and near-zero hairline strokes.
@@ -62,6 +64,100 @@ pub fn palette_for(is_dark: bool) -> InkPalette {
     } else {
         paper_palette()
     }
+}
+
+pub fn glass_paper_palette() -> InkPalette {
+    InkPalette {
+        s1: Color::hex(0x1b1b19).alpha(0.06),
+        s2: Color::hex(0xffffff).alpha(0.22),
+        s3: Color::hex(0xffffff).alpha(0.42),
+        s4: Color::hex(0xffffff).alpha(0.58),
+        t1: Color::hex(0x161618),
+        t2: Color::hex(0x46464a),
+        t3: Color::hex(0x68686e),
+        zhu: Color::hex(0xb03a24),
+        zhu_wash: Color::hex(0xb03a24).alpha(0.14),
+        hover_wash: Color::hex(0x1b1b19).alpha(0.06),
+        pine: Color::hex(0x3d7c5e),
+        danger: Color::hex(0x9c2e3d),
+        danger_wash: Color::hex(0x9c2e3d).alpha(0.14),
+    }
+}
+
+pub fn glass_ink_palette() -> InkPalette {
+    InkPalette {
+        s1: Color::hex(0x000000).alpha(0.18),
+        s2: Color::hex(0x141416).alpha(0.18),
+        s3: Color::hex(0xffffff).alpha(0.075),
+        s4: Color::hex(0xffffff).alpha(0.12),
+        t1: Color::hex(0xf5f5f7),
+        t2: Color::hex(0xc8c8ce),
+        t3: Color::hex(0x9898a0),
+        zhu: Color::hex(0xe86346),
+        zhu_wash: Color::hex(0xe25a3d).alpha(0.24),
+        hover_wash: Color::hex(0xffffff).alpha(0.08),
+        pine: Color::hex(0x5fad85),
+        danger: Color::hex(0xf0717f),
+        danger_wash: Color::hex(0xd95f6e).alpha(0.22),
+    }
+}
+
+pub fn palette_for_style(is_dark: bool, style: PanelStyle) -> InkPalette {
+    match style {
+        PanelStyle::Inkstone => palette_for(is_dark),
+        PanelStyle::LiquidGlass => {
+            if is_dark {
+                glass_ink_palette()
+            } else {
+                glass_paper_palette()
+            }
+        }
+    }
+}
+
+pub fn themes_for_style(style: PanelStyle) -> (Theme, Theme) {
+    match style {
+        PanelStyle::Inkstone => (paper_theme(), ink_theme()),
+        PanelStyle::LiquidGlass => (glass_paper_theme(), glass_ink_theme()),
+    }
+}
+
+pub fn glass_paper_theme() -> Theme {
+    let p = glass_paper_palette();
+    let mut t = paper_theme();
+    t.background = Color::hex(0x000000).alpha(0.0);
+    t.surface = p.s3;
+    t.muted = p.s1;
+    t.foreground = p.t1;
+    t.muted_foreground = p.t3;
+    t.border = Color::hex(0x1b1b19).alpha(0.06);
+    t.border_strong = Color::hex(0x1b1b19).alpha(0.14);
+    t.accent = p.zhu;
+    t.selection = p.zhu_wash;
+    t.secondary = p.s1;
+    t.secondary_foreground = p.t2;
+    t.danger = p.danger;
+    t.success = p.pine;
+    t
+}
+
+pub fn glass_ink_theme() -> Theme {
+    let p = glass_ink_palette();
+    let mut t = ink_theme();
+    t.background = Color::hex(0x000000).alpha(0.0);
+    t.surface = p.s3;
+    t.muted = p.s1;
+    t.foreground = p.t1;
+    t.muted_foreground = p.t3;
+    t.border = Color::hex(0xffffff).alpha(0.06);
+    t.border_strong = Color::hex(0xffffff).alpha(0.14);
+    t.accent = p.zhu;
+    t.selection = p.zhu_wash;
+    t.secondary = p.s4;
+    t.secondary_foreground = p.t2;
+    t.danger = p.danger;
+    t.success = p.pine;
+    t
 }
 
 pub fn paper_theme() -> Theme {

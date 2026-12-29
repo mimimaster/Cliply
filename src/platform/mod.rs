@@ -180,11 +180,18 @@ pub fn picker_origin(width: f64, height: f64) -> (f32, f32) {
     }
 }
 
-pub fn configure_picker_window(handle: RawWindowHandle) {
+pub fn configure_picker_window(handle: RawWindowHandle, glass: bool) {
     #[cfg(target_os = "macos")]
-    macos::configure_picker_window(handle);
+    macos::configure_picker_window(handle, glass);
     #[cfg(not(target_os = "macos"))]
-    let _ = handle;
+    let _ = (handle, glass);
+}
+
+pub fn configure_manager_window(handle: RawWindowHandle, glass: bool) {
+    #[cfg(target_os = "macos")]
+    macos::configure_manager_window(handle, glass);
+    #[cfg(not(target_os = "macos"))]
+    let _ = (handle, glass);
 }
 
 pub fn make_thumbnail_png(bytes: &[u8], max_px: u32) -> Result<(Vec<u8>, u32, u32), String> {

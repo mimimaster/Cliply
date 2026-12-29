@@ -1,15 +1,17 @@
-use cpui::{Bitmap, Key, KeyCode, Shortcut, Style, Ui};
+use cpui::raw_window_handle::HasWindowHandle;
+use cpui::{Bitmap, Color, Key, KeyCode, Shortcut, Style, Ui};
 use cpui_icons::IconName;
 
 use crate::contracts::{
-    AppSettings, ClearScope, FilterKind, ItemDetail, ItemKind, ItemSummary, StorageStats,
-    TrayClickAction, THUMB_MAX_PX,
+    AppSettings, ClearScope, FilterKind, ItemDetail, ItemKind, ItemSummary, PanelStyle,
+    StorageStats, TrayClickAction, THUMB_MAX_PX,
 };
 use crate::media::BoundedBitmapCache;
+use crate::platform;
 use crate::ui::shared::{
     empty_state, filter_bar, format_bytes, icon_for_kind, row_meta_line, status_banner,
 };
-use crate::ui::theme::{palette_for, InkPalette};
+use crate::ui::theme::{palette_for_style, InkPalette};
 
 pub const MANAGER_WIDTH: f64 = 860.0;
 pub const MANAGER_HEIGHT: f64 = 580.0;
@@ -63,6 +65,7 @@ pub struct ManagerState {
     pub pending_clear_scope: Option<ClearScope>,
     pub pending_eviction_preview: Option<usize>,
     pub recording_shortcut: Option<RecordingShortcut>,
+    pub configured: bool,
     pub toast_message: Option<String>,
     pub last_revision: u64,
 }
@@ -85,6 +88,7 @@ impl ManagerState {
             pending_clear_scope: None,
             pending_eviction_preview: None,
             recording_shortcut: None,
+            configured: false,
             toast_message: None,
             last_revision: 0,
         }
@@ -112,7 +116,14 @@ impl ManagerState {
         ax_trusted: bool,
         disk_warning: Option<&str>,
     ) -> ManagerAction {
-        let p = palette_for(ui.theme().is_dark());
+        let is_glass = self.settings_draft.panel_style == PanelStyle::LiquidGlass;
+        if !self.configured {
+            if let Ok(handle) = ui.window_handle() {
+                platform::configure_manager_window(handle.as_raw(), is_glass);
+                self.configured = true;
+            }
+        }
+        let p = palette_for_style(ui.theme().is_dark(), self.settings_draft.panel_style);
         let composing = !ui.input().preedit.is_empty();
         let mut action = ManagerAction::None;
 
@@ -269,6 +280,31 @@ impl ManagerState {
         let mut action = ManagerAction::None;
         let mut thumb_req: Option<i64> = None;
 
+        // Intercept Up/Down BEFORE the history search `text_input` claims editing keys.
+        if ui.input().preedit.is_empty() && !self.items.is_empty() {
+            let cur_idx = self
+                .selected_id
+                .and_then(|id| self.items.iter().position(|i| i.id == id))
+                .unwrap_or(0);
+            if ui.take_key(Key::Down) {
+                let next_idx = (cur_idx + 1).min(self.items.len() - 1);
+                if let Some(item) = self.items.get(next_idx) {
+                    if self.selected_id != Some(item.id) {
+                        self.selected_id = Some(item.id);
+                        action = ManagerAction::SelectItem { id: item.id };
+                    }
+                }
+            } else if ui.take_key(Key::Up) {
+                let next_idx = cur_idx.saturating_sub(1);
+                if let Some(item) = self.items.get(next_idx) {
+                    if self.selected_id != Some(item.id) {
+                        self.selected_id = Some(item.id);
+                        action = ManagerAction::SelectItem { id: item.id };
+                    }
+                }
+            }
+        }
+
         // Middle list column (s2)
         ui.column()
             .style(Style::column().w(310.0).h_fill().p(12.0).gap(8.0).bg(p.s2))
@@ -409,7 +445,15 @@ impl ManagerState {
                                         .gap(10.0)
                                         .px(10.0)
                                         .rounded(8.0)
-                                        .bg(if active { p.zhu_wash } else { p.s2 }),
+                                        .bg(if active {
+                                            p.zhu_wash
+                                        } else if self.settings_draft.panel_style
+                                            == PanelStyle::LiquidGlass
+                                        {
+                                            Color::hex(0x000000).alpha(0.0)
+                                        } else {
+                                            p.s2
+                                        }),
                                 )
                                 .hover(move |s| {
                                     s.bg(if active { p.zhu_wash } else { p.hover_wash })
@@ -834,6 +878,19 @@ impl ManagerState {
                     .style(Style::column().w_fill().p(14.0).gap(10.0).bg(p.s2).rounded(10.0))
                     .children(|ui| {
                         ui.text("通用与快捷键").font_medium().text_color(p.t2);
+                        ui.row()
+                            .style(Style::row().w_fill().items_center().justify_between().gap(10.0))
+                            .children(|ui| {
+                                ui.text("面板外观").text_color(p.t1);
+                                let mut style = self.settings_draft.panel_style;
+                                if ui.segmented(&mut style).small().children(|g| {
+                                    g.item(PanelStyle::Inkstone, "纯净实色");
+                                    g.item(PanelStyle::LiquidGlass, "macOS 液态玻璃");
+                                }) {
+                                    self.settings_draft.panel_style = style;
+                                    dirty = true;
+                                }
+                            });
                         ui.row()
                             .style(Style::row().w_fill().items_center().justify_between().gap(10.0))
                             .children(|ui| {

@@ -1,14 +1,14 @@
 use cpui::raw_window_handle::HasWindowHandle;
-use cpui::{Bitmap, Key, Shortcut, Style, Ui};
+use cpui::{Bitmap, Color, Key, Shortcut, Style, Ui};
 use cpui_icons::IconName;
 
-use crate::contracts::{FilterKind, ItemDetail, ItemKind, ItemSummary, THUMB_MAX_PX};
+use crate::contracts::{FilterKind, ItemDetail, ItemKind, ItemSummary, PanelStyle, THUMB_MAX_PX};
 use crate::media::BoundedBitmapCache;
 use crate::platform;
 use crate::ui::shared::{
     empty_state, filter_bar, format_bytes, icon_for_kind, row_meta_line, status_banner,
 };
-use crate::ui::theme::{palette_for, InkPalette};
+use crate::ui::theme::{palette_for_style, InkPalette};
 
 pub const PICKER_WIDTH: f64 = 380.0;
 pub const PICKER_HEIGHT: f64 = 468.0;
@@ -70,6 +70,7 @@ pub struct PickerViewContext<'a> {
     pub auto_paste: bool,
     pub prefer_plain: bool,
     pub ax_trusted: bool,
+    pub panel_style: PanelStyle,
     pub quota_warning: Option<&'a str>,
 }
 
@@ -126,11 +127,13 @@ impl PickerState {
             auto_paste,
             prefer_plain,
             ax_trusted,
+            panel_style,
             quota_warning,
         } = ctx;
+        let is_glass = panel_style == PanelStyle::LiquidGlass;
         if !self.configured {
             if let Ok(handle) = ui.window_handle() {
-                platform::configure_picker_window(handle.as_raw());
+                platform::configure_picker_window(handle.as_raw(), is_glass);
                 self.configured = true;
             }
         }
@@ -144,16 +147,166 @@ impl PickerState {
         }
 
         let is_dark = ui.theme().is_dark();
-        let p = palette_for(is_dark);
+        let p = palette_for_style(is_dark, panel_style);
         let composing = !ui.input().preedit.is_empty();
         let mut action = PickerAction::None;
         let mut thumb_requests: Vec<i64> = Vec::new();
 
+        // Intercept list navigation & shortcut keys BEFORE `text_input` claims `KeySet::EDITING`.
+        // Plain typing and active IME composition still pass straight through to the search input.
+        if !composing {
+            const FILTERS: [FilterKind; 5] = [
+                FilterKind::All,
+                FilterKind::Text,
+                FilterKind::Image,
+                FilterKind::File,
+                FilterKind::Pinned,
+            ];
+            let shortcuts = ui.input().shortcuts.clone();
+            let has_sc = |sc: Shortcut| shortcuts.contains(&sc);
+            let is_alt_enter = has_sc(Shortcut::new(Key::Enter).alt());
+            let is_shift_enter = has_sc(Shortcut::new(Key::Enter).shift()) || ui.input().shift;
+            let is_cmd_left = has_sc(Shortcut::command(Key::Left));
+            let is_cmd_right = has_sc(Shortcut::command(Key::Right));
+            let is_ctrl_tab = has_sc(Shortcut::new(Key::Tab).ctrl());
+            let is_ctrl_shift_tab = has_sc(Shortcut::new(Key::Tab).ctrl().shift());
+            let is_alt_space = has_sc(Shortcut::command(Key::Space).alt())
+                || has_sc(Shortcut::new(Key::Space).alt());
+            let is_cmd_backspace = has_sc(Shortcut::command(Key::Backspace));
+            let is_alt_backspace = has_sc(Shortcut::new(Key::Backspace).alt());
+            let is_cmd_delete = has_sc(Shortcut::command(Key::Delete));
+            let is_alt_delete = has_sc(Shortcut::new(Key::Delete).alt());
+
+            if has_sc(Shortcut::command(',')) {
+                action = PickerAction::OpenManager;
+            } else if has_sc(Shortcut::command('m')) {
+                action = PickerAction::ToggleAutoPaste;
+            } else if has_sc(Shortcut::command('t')) {
+                action = PickerAction::TogglePreferPlain;
+            } else if has_sc(Shortcut::command('p')) {
+                if let Some(id) = self.selected_id() {
+                    action = PickerAction::TogglePin { id };
+                }
+            } else if is_cmd_left || is_ctrl_shift_tab {
+                let _ = ui.take_key(Key::Left);
+                let _ = ui.take_key(Key::Tab);
+                let idx = FILTERS.iter().position(|f| *f == self.filter).unwrap_or(0);
+                self.filter = FILTERS[(idx + FILTERS.len() - 1) % FILTERS.len()];
+                self.selected_index = 0;
+                self.scroll_pending = true;
+                action = PickerAction::QueryChanged;
+            } else if is_cmd_right || is_ctrl_tab {
+                let _ = ui.take_key(Key::Right);
+                let _ = ui.take_key(Key::Tab);
+                let idx = FILTERS.iter().position(|f| *f == self.filter).unwrap_or(0);
+                self.filter = FILTERS[(idx + 1) % FILTERS.len()];
+                self.selected_index = 0;
+                self.scroll_pending = true;
+                action = PickerAction::QueryChanged;
+            } else if ui.take_key(Key::Escape) {
+                if self.show_preview {
+                    self.show_preview = false;
+                    self.preview_bitmap = None;
+                    self.preview_detail = None;
+                } else {
+                    action = PickerAction::Close;
+                }
+            } else if ui.take_key(Key::Down) {
+                if !self.items.is_empty() {
+                    self.selected_index = (self.selected_index + 1).min(self.items.len() - 1);
+                    self.scroll_pending = true;
+                    if self.show_preview {
+                        if let Some(id) = self.selected_id() {
+                            action = PickerAction::RequestPreview { id };
+                        }
+                    }
+                }
+            } else if ui.take_key(Key::Up) {
+                if !self.items.is_empty() {
+                    self.selected_index = self.selected_index.saturating_sub(1);
+                    self.scroll_pending = true;
+                    if self.show_preview {
+                        if let Some(id) = self.selected_id() {
+                            action = PickerAction::RequestPreview { id };
+                        }
+                    }
+                }
+            } else if is_alt_space
+                || ui.take_key(Key::Tab)
+                || (self.query.is_empty() && ui.take_key(Key::Space))
+            {
+                let _ = ui.take_key(Key::Space);
+                self.show_preview = !self.show_preview;
+                if self.show_preview {
+                    if let Some(id) = self.selected_id() {
+                        action = PickerAction::RequestPreview { id };
+                    }
+                } else {
+                    self.preview_bitmap = None;
+                    self.preview_detail = None;
+                }
+            } else if is_alt_backspace
+                || is_alt_delete
+                || (self.query.is_empty() && (is_cmd_backspace || is_cmd_delete))
+            {
+                let _ = ui.take_key(Key::Backspace);
+                let _ = ui.take_key(Key::Delete);
+                if let Some(id) = self.selected_id() {
+                    action = PickerAction::Delete { id };
+                }
+            } else if ui.take_key(Key::Enter) {
+                if let Some(id) = self.selected_id() {
+                    action = PickerAction::Paste {
+                        id,
+                        plain_only: is_shift_enter || prefer_plain,
+                        force_copy_only: is_alt_enter,
+                    };
+                }
+            } else {
+                for n in 1..=9u8 {
+                    let ch = (b'0' + n) as char;
+                    if has_sc(Shortcut::command(ch).alt()) {
+                        if let Some(item) = self.items.get((n - 1) as usize) {
+                            action = PickerAction::Paste {
+                                id: item.id,
+                                plain_only: prefer_plain,
+                                force_copy_only: true,
+                            };
+                        }
+                        break;
+                    } else if has_sc(Shortcut::command(ch).shift()) {
+                        if let Some(item) = self.items.get((n - 1) as usize) {
+                            action = PickerAction::Paste {
+                                id: item.id,
+                                plain_only: true,
+                                force_copy_only: false,
+                            };
+                        }
+                        break;
+                    } else if has_sc(Shortcut::command(ch)) {
+                        if let Some(item) = self.items.get((n - 1) as usize) {
+                            action = PickerAction::Paste {
+                                id: item.id,
+                                plain_only: prefer_plain,
+                                force_copy_only: false,
+                            };
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
         ui.column()
-            .style(Style::column().fill().bg(p.s2))
+            .style(
+                Style::column()
+                    .fill()
+                    .bg(p.s2)
+                    .rounded(if is_glass { 14.0 } else { 0.0 }),
+            )
             .children(|ui| {
                 // 1. Search band (s3 elevated tonal surface, zero outer card/border)
-                let search_focused = ui
+                let _search_focused = ui
                     .row()
                     .style(
                         Style::row()
@@ -299,6 +452,7 @@ impl PickerState {
                                 item,
                                 row,
                                 is_selected,
+                                is_glass,
                                 thumb_bmp.as_ref(),
                             );
                             if row_action {
@@ -442,146 +596,6 @@ impl PickerState {
                                     .text_color(p.t3);
                             });
                     });
-
-                // Keyboard bindings (strictly skipped during active IME composition)
-                if !composing && matches!(action, PickerAction::None) {
-                    const FILTERS: [FilterKind; 5] = [
-                        FilterKind::All,
-                        FilterKind::Text,
-                        FilterKind::Image,
-                        FilterKind::File,
-                        FilterKind::Pinned,
-                    ];
-                    if ui.shortcut_pressed(Shortcut::command(',')) {
-                        action = PickerAction::OpenManager;
-                    } else if ui.shortcut_pressed(Shortcut::command('m')) {
-                        action = PickerAction::ToggleAutoPaste;
-                    } else if ui.shortcut_pressed(Shortcut::command('t')) {
-                        action = PickerAction::TogglePreferPlain;
-                    } else if ui.shortcut_pressed(Shortcut::command(Key::Left))
-                        || ui.shortcut_pressed(Shortcut::new(Key::Tab).ctrl().shift())
-                    {
-                        let idx = FILTERS.iter().position(|f| *f == self.filter).unwrap_or(0);
-                        self.filter = FILTERS[(idx + FILTERS.len() - 1) % FILTERS.len()];
-                        self.selected_index = 0;
-                        action = PickerAction::QueryChanged;
-                    } else if ui.shortcut_pressed(Shortcut::command(Key::Right))
-                        || ui.shortcut_pressed(Shortcut::new(Key::Tab).ctrl())
-                    {
-                        let idx = FILTERS.iter().position(|f| *f == self.filter).unwrap_or(0);
-                        self.filter = FILTERS[(idx + 1) % FILTERS.len()];
-                        self.selected_index = 0;
-                        action = PickerAction::QueryChanged;
-                    } else if ui.key_pressed(Key::Escape) {
-                        if self.show_preview {
-                            self.show_preview = false;
-                            self.preview_bitmap = None;
-                            self.preview_detail = None;
-                        } else {
-                            action = PickerAction::Close;
-                        }
-                    } else if ui.key_pressed(Key::Down) {
-                        if !self.items.is_empty() {
-                            self.selected_index =
-                                (self.selected_index + 1).min(self.items.len() - 1);
-                            self.scroll_pending = true;
-                            if self.show_preview {
-                                if let Some(id) = self.selected_id() {
-                                    action = PickerAction::RequestPreview { id };
-                                }
-                            }
-                        }
-                    } else if ui.key_pressed(Key::Up) {
-                        if !self.items.is_empty() {
-                            self.selected_index = self.selected_index.saturating_sub(1);
-                            self.scroll_pending = true;
-                            if self.show_preview {
-                                if let Some(id) = self.selected_id() {
-                                    action = PickerAction::RequestPreview { id };
-                                }
-                            }
-                        }
-                    } else if ui.shortcut_pressed(Shortcut::command('p')) {
-                        if let Some(id) = self.selected_id() {
-                            action = PickerAction::TogglePin { id };
-                        }
-                    } else if ui.shortcut_pressed(Shortcut::command(Key::Space).alt())
-                        || (!search_focused && ui.key_pressed(Key::Space))
-                        || ui.key_pressed(Key::Tab)
-                    {
-                        self.show_preview = !self.show_preview;
-                        if self.show_preview {
-                            if let Some(id) = self.selected_id() {
-                                action = PickerAction::RequestPreview { id };
-                            }
-                        } else {
-                            self.preview_bitmap = None;
-                            self.preview_detail = None;
-                        }
-                    } else if ui.shortcut_pressed(Shortcut::command(Key::Backspace))
-                        || ui.shortcut_pressed(Shortcut::command(Key::Delete))
-                    {
-                        if let Some(id) = self.selected_id() {
-                            action = PickerAction::Delete { id };
-                        }
-                    } else if ui.shortcut_pressed(Shortcut::new(Key::Enter).alt()) {
-                        if let Some(id) = self.selected_id() {
-                            action = PickerAction::Paste {
-                                id,
-                                plain_only: ui.input().shift || prefer_plain,
-                                force_copy_only: true,
-                            };
-                        }
-                    } else if ui.shortcut_pressed(Shortcut::new(Key::Enter).shift()) {
-                        if let Some(id) = self.selected_id() {
-                            action = PickerAction::Paste {
-                                id,
-                                plain_only: true,
-                                force_copy_only: false,
-                            };
-                        }
-                    } else if ui.key_pressed(Key::Enter) {
-                        if let Some(id) = self.selected_id() {
-                            action = PickerAction::Paste {
-                                id,
-                                plain_only: ui.input().shift || prefer_plain,
-                                force_copy_only: false,
-                            };
-                        }
-                    } else {
-                        for n in 1..=9u8 {
-                            let ch = (b'0' + n) as char;
-                            if ui.shortcut_pressed(Shortcut::command(ch).alt()) {
-                                if let Some(item) = self.items.get((n - 1) as usize) {
-                                    action = PickerAction::Paste {
-                                        id: item.id,
-                                        plain_only: prefer_plain,
-                                        force_copy_only: true,
-                                    };
-                                }
-                                break;
-                            } else if ui.shortcut_pressed(Shortcut::command(ch).shift()) {
-                                if let Some(item) = self.items.get((n - 1) as usize) {
-                                    action = PickerAction::Paste {
-                                        id: item.id,
-                                        plain_only: true,
-                                        force_copy_only: false,
-                                    };
-                                }
-                                break;
-                            } else if ui.shortcut_pressed(Shortcut::command(ch)) {
-                                if let Some(item) = self.items.get((n - 1) as usize) {
-                                    action = PickerAction::Paste {
-                                        id: item.id,
-                                        plain_only: prefer_plain,
-                                        force_copy_only: false,
-                                    };
-                                }
-                                break;
-                            }
-                        }
-                    }
-                }
             });
 
         if matches!(action, PickerAction::None) {
@@ -599,9 +613,16 @@ fn render_picker_row(
     item: &ItemSummary,
     row: usize,
     selected: bool,
+    is_glass: bool,
     thumb: Option<&Bitmap>,
 ) -> (bool, cpui::Response) {
-    let base_bg = if selected { p.zhu_wash } else { p.s2 };
+    let base_bg = if selected {
+        p.zhu_wash
+    } else if is_glass {
+        Color::hex(0x000000).alpha(0.0)
+    } else {
+        p.s2
+    };
     let mut pin_toggled = false;
     let (_, resp) = ui
         .row()

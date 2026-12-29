@@ -102,6 +102,14 @@ pub enum TrayClickAction {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+pub enum PanelStyle {
+    #[default]
+    Inkstone,
+    LiquidGlass,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
 pub enum ClearScope {
     Last5Minutes,
     Last15Minutes,
@@ -135,6 +143,7 @@ pub struct AppSettings {
     pub picker_shortcut: String,
     pub manager_shortcut: String,
     pub tray_click: TrayClickAction,
+    pub panel_style: PanelStyle,
     pub launch_at_login: bool,
     pub ignored_bundle_ids: Vec<String>,
     pub ignored_utis: Vec<String>,
@@ -157,6 +166,7 @@ impl Default for AppSettings {
             picker_shortcut: "mod-shift-v".to_string(),
             manager_shortcut: "mod-alt-v".to_string(),
             tray_click: TrayClickAction::Picker,
+            panel_style: PanelStyle::Inkstone,
             launch_at_login: false,
             ignored_bundle_ids: DEFAULT_IGNORED_BUNDLE_IDS
                 .iter()
@@ -563,5 +573,21 @@ mod tests {
         assert!(s.is_bundle_ignored("COM.APPLE.PASSWORDS"));
         assert!(s.is_uti_ignored("org.nspasteboard.ConcealedType"));
         assert!(!s.is_bundle_ignored("com.apple.TextEdit"));
+    }
+
+    #[test]
+    fn panel_style_defaults_to_inkstone_for_legacy_json_and_roundtrips() {
+        let legacy: AppSettings = serde_json::from_str(r#"{"max_items": 250}"#).unwrap();
+        assert_eq!(legacy.panel_style, PanelStyle::Inkstone);
+        assert_eq!(legacy.max_items, 250);
+
+        let glass = AppSettings {
+            panel_style: PanelStyle::LiquidGlass,
+            ..Default::default()
+        };
+        let raw = serde_json::to_string(&glass).unwrap();
+        assert!(raw.contains(r#""panel_style":"liquid_glass""#));
+        let restored: AppSettings = serde_json::from_str(&raw).unwrap();
+        assert_eq!(restored.panel_style, PanelStyle::LiquidGlass);
     }
 }

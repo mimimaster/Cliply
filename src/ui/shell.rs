@@ -10,17 +10,17 @@ use cpui::{App, AppControl, Bitmap, Options, Shortcut, Ui, Waker, Window};
 use cpui_desktop::{Event as HotkeyEvent, GlobalShortcuts};
 
 use crate::contracts::{
-    AppSettings, ClearScope, IngestOutcome, IngestRejectReason, ItemDetail, PasteTarget,
-    QueryRequest, TrayClickAction, APP_ID, PREVIEW_MAX_PX, THUMB_MAX_PX,
+    AppSettings, ClearScope, IngestOutcome, IngestRejectReason, ItemDetail, PanelStyle,
+    PasteTarget, QueryRequest, TrayClickAction, APP_ID, PREVIEW_MAX_PX, THUMB_MAX_PX,
 };
 use crate::media::{decode_png_to_bitmap_bounded, BoundedBitmapCache};
 use crate::platform::{self, PlatformTray, PollOutcome, TrayEvent};
 use crate::storage::ClipboardStore;
-use crate::ui::manager::{ManagerAction, ManagerState, MANAGER_HEIGHT, MANAGER_WIDTH};
+use crate::ui::manager::{ManagerAction, ManagerState, ManagerTab, MANAGER_HEIGHT, MANAGER_WIDTH};
 use crate::ui::picker::{
     PickerAction, PickerState, PickerViewContext, PICKER_HEIGHT, PICKER_WIDTH,
 };
-use crate::ui::theme::{ink_theme, paper_theme};
+use crate::ui::theme::themes_for_style;
 
 const PICKER_LIMIT: usize = 200;
 const MANAGER_LIMIT: usize = 400;
@@ -76,6 +76,7 @@ pub struct CliplyApp {
     inflight_thumbs: HashSet<(u64, i64)>,
     pending_open_picker: bool,
     pending_open_manager: bool,
+    pending_reopen_manager_tab: Option<ManagerTab>,
     quota_warning: Option<String>,
     tx: Sender<BgEvent>,
     rx: Receiver<BgEvent>,
@@ -106,6 +107,7 @@ impl CliplyApp {
             inflight_thumbs: HashSet::new(),
             pending_open_picker: false,
             pending_open_manager: false,
+            pending_reopen_manager_tab: None,
             quota_warning: None,
             tx,
             rx,
@@ -299,19 +301,22 @@ impl CliplyApp {
         let state = PickerState::new();
         self.picker = Some(state);
         self.refresh_picker();
+        let style = self.store.settings().panel_style;
+        let is_glass = style == PanelStyle::LiquidGlass;
+        let (light, dark) = themes_for_style(style);
         let (ox, oy) = platform::picker_origin(PICKER_WIDTH, PICKER_HEIGHT);
         app.open_window(
             picker_window(),
             Options::new("Cliply")
                 .decorations(false)
-                .transparent(false)
+                .transparent(is_glass)
                 .always_on_top(true)
                 .skip_taskbar(true)
                 .resizable(false)
                 .focused(true)
                 .position(ox, oy)
                 .size(PICKER_WIDTH as f32, PICKER_HEIGHT as f32)
-                .themes(paper_theme(), ink_theme()),
+                .themes(light, dark),
         );
     }
 
@@ -326,14 +331,18 @@ impl CliplyApp {
     }
 
     fn open_manager(&mut self, app: &mut AppControl<'_>) {
+        let style = self.store.settings().panel_style;
+        let is_glass = style == PanelStyle::LiquidGlass;
+        let (light, dark) = themes_for_style(style);
         if self.manager.is_some() {
             app.open_window(
                 manager_window(),
                 Options::new("Cliply — 管理面板")
+                    .transparent(is_glass)
                     .size(MANAGER_WIDTH as f32, MANAGER_HEIGHT as f32)
                     .min_size(720.0, 480.0)
                     .focused(true)
-                    .themes(paper_theme(), ink_theme()),
+                    .themes(light, dark),
             );
             return;
         }
@@ -347,10 +356,11 @@ impl CliplyApp {
         app.open_window(
             manager_window(),
             Options::new("Cliply — 管理面板")
+                .transparent(is_glass)
                 .size(MANAGER_WIDTH as f32, MANAGER_HEIGHT as f32)
                 .min_size(720.0, 480.0)
                 .focused(true)
-                .themes(paper_theme(), ink_theme()),
+                .themes(light, dark),
         );
     }
 
@@ -529,6 +539,7 @@ impl CliplyApp {
             self.store.bump_policy_epoch();
         }
         if let Ok(next) = self.store.update_settings(next.clone()) {
+            let style_changed = next.panel_style != prev.panel_style;
             if let Ok(mut guard) = self.shared_settings.lock() {
                 *guard = next.clone();
             }
@@ -543,7 +554,14 @@ impl CliplyApp {
                     .store
                     .estimate_eviction(next.max_items, next.retention_days, next.max_disk_mb)
                     .ok();
-                m.toast_message = Some("设置已保存".to_string());
+                m.toast_message = Some(if style_changed {
+                    "已切换面板外观".to_string()
+                } else {
+                    "设置已保存".to_string()
+                });
+                if style_changed {
+                    self.pending_reopen_manager_tab = Some(m.tab);
+                }
             }
         }
     }
@@ -693,6 +711,14 @@ impl App for CliplyApp {
             self.refresh_manager();
         }
 
+        if let Some(tab) = self.pending_reopen_manager_tab.take() {
+            self.close_manager(Some(app));
+            self.open_manager(app);
+            if let Some(m) = self.manager.as_mut() {
+                m.tab = tab;
+                m.toast_message = Some("已切换面板外观".to_string());
+            }
+        }
         if self.pending_open_manager {
             self.pending_open_manager = false;
             self.open_manager(app);
@@ -711,6 +737,7 @@ impl App for CliplyApp {
             let paused = settings.paused;
             let auto_paste = settings.auto_paste;
             let prefer_plain = settings.prefer_plain_text;
+            let panel_style = settings.panel_style;
             let ignore_next = self.ignore_next_once.load(Ordering::Acquire);
             let ax_trusted = platform::ax_is_trusted();
             let quota_warn = self.quota_warning.clone();
@@ -725,6 +752,7 @@ impl App for CliplyApp {
                         auto_paste,
                         prefer_plain,
                         ax_trusted,
+                        panel_style,
                         quota_warning: quota_warn.as_deref(),
                     },
                 ),
@@ -927,8 +955,7 @@ pub fn run_app() -> Result<(), cpui::Error> {
             return Ok(());
         }
     };
-    let options = Options::new("Cliply")
-        .app_id(APP_ID)
-        .themes(paper_theme(), ink_theme());
+    let (light, dark) = themes_for_style(store.settings().panel_style);
+    let options = Options::new("Cliply").app_id(APP_ID).themes(light, dark);
     cpui::run_in_background(options, CliplyApp::new(store))
 }

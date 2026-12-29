@@ -517,3 +517,65 @@ int cliply_write_lazy_image_to_pasteboard(
         return 1;
     }
 }
+
+/// Applies native macOS 26 Liquid Glass (`NSGlassEffectView`) behind the winit
+/// content view, falling back gracefully to `NSVisualEffectView` on macOS 14–15.
+/// Passing `enable_glass == 0` leaves opaque Inkstone windows untouched.
+void cliply_apply_window_material(void *ns_view_ptr, int enable_glass, double corner_radius) {
+    if (!enable_glass || !ns_view_ptr) {
+        return;
+    }
+    @autoreleasepool {
+        NSView *winitView = (__bridge NSView *)ns_view_ptr;
+        NSWindow *window = [winitView window];
+        if (!window) {
+            return;
+        }
+        static const void *kGlassInstalledKey = &kGlassInstalledKey;
+        NSView *existing = objc_getAssociatedObject(window, kGlassInstalledKey);
+        if (existing) {
+            if (@available(macOS 26.0, *)) {
+                if ([existing isKindOfClass:[NSGlassEffectView class]]) {
+                    ((NSGlassEffectView *)existing).cornerRadius = (CGFloat)corner_radius;
+                }
+            }
+            return;
+        }
+
+        [window setOpaque:NO];
+        [window setBackgroundColor:[NSColor clearColor]];
+        [window setHasShadow:YES];
+        winitView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+
+        NSView *inner = winitView;
+        if (@available(macOS 26.0, *)) {
+            if (NSClassFromString(@"NSGlassEffectView") != nil) {
+                NSGlassEffectView *glass = [[NSGlassEffectView alloc] initWithFrame:inner.frame];
+                glass.style = NSGlassEffectViewStyleRegular;
+                glass.cornerRadius = (CGFloat)corner_radius;
+                glass.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+                [window setContentView:glass];
+                glass.contentView = inner;
+                [window makeFirstResponder:inner];
+                objc_setAssociatedObject(window, kGlassInstalledKey, glass, OBJC_ASSOCIATION_ASSIGN);
+                return;
+            }
+        }
+
+        NSVisualEffectView *fx = [[NSVisualEffectView alloc] initWithFrame:inner.frame];
+        fx.material = NSVisualEffectMaterialPopover;
+        fx.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+        fx.state = NSVisualEffectStateActive;
+        fx.wantsLayer = YES;
+        if (corner_radius > 0.0) {
+            fx.layer.cornerRadius = (CGFloat)corner_radius;
+            fx.layer.masksToBounds = YES;
+        }
+        fx.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        [window setContentView:fx];
+        inner.frame = fx.bounds;
+        [fx addSubview:inner];
+        [window makeFirstResponder:inner];
+        objc_setAssociatedObject(window, kGlassInstalledKey, fx, OBJC_ASSOCIATION_ASSIGN);
+    }
+}

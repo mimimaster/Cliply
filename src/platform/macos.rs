@@ -102,6 +102,11 @@ extern "C" {
         self_marker_uti: *const c_char,
         out_change_count: *mut i64,
     ) -> c_int;
+    fn cliply_apply_window_material(
+        ns_view_ptr: *mut c_void,
+        enable_glass: c_int,
+        corner_radius: f64,
+    );
 }
 
 pub fn set_accessory_activation_policy() {
@@ -192,7 +197,7 @@ pub fn picker_origin(width: f64, height: f64) -> (f32, f32) {
     (ox as f32, oy as f32)
 }
 
-pub fn configure_picker_window(handle: RawWindowHandle) {
+pub fn configure_picker_window(handle: RawWindowHandle, glass: bool) {
     let RawWindowHandle::AppKit(appkit) = handle else {
         return;
     };
@@ -210,6 +215,22 @@ pub fn configure_picker_window(handle: RawWindowHandle) {
                 | NSWindowCollectionBehavior::IgnoresCycle
                 | NSWindowCollectionBehavior::Transient,
         );
+        if glass {
+            cliply_apply_window_material(view_ptr, 1, 14.0);
+        }
+    }
+}
+
+pub fn configure_manager_window(handle: RawWindowHandle, glass: bool) {
+    let RawWindowHandle::AppKit(appkit) = handle else {
+        return;
+    };
+    let view_ptr = appkit.ns_view.as_ptr();
+    unsafe {
+        cliply_enable_first_mouse(view_ptr);
+        if glass {
+            cliply_apply_window_material(view_ptr, 1, 0.0);
+        }
     }
 }
 
