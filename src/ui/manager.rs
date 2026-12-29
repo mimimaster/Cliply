@@ -1,4 +1,4 @@
-use cpui::{Bitmap, Style, Ui};
+use cpui::{Bitmap, Key, KeyCode, Shortcut, Style, Ui};
 use cpui_icons::IconName;
 
 use crate::contracts::{
@@ -13,6 +13,12 @@ use crate::ui::theme::{palette_for, InkPalette};
 
 pub const MANAGER_WIDTH: f64 = 860.0;
 pub const MANAGER_HEIGHT: f64 = 580.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordingShortcut {
+    Picker,
+    Manager,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ManagerTab {
@@ -56,6 +62,7 @@ pub struct ManagerState {
     pub new_uti: String,
     pub pending_clear_scope: Option<ClearScope>,
     pub pending_eviction_preview: Option<usize>,
+    pub recording_shortcut: Option<RecordingShortcut>,
     pub toast_message: Option<String>,
     pub last_revision: u64,
 }
@@ -77,6 +84,7 @@ impl ManagerState {
             new_uti: String::new(),
             pending_clear_scope: None,
             pending_eviction_preview: None,
+            recording_shortcut: None,
             toast_message: None,
             last_revision: 0,
         }
@@ -105,7 +113,57 @@ impl ManagerState {
         disk_warning: Option<&str>,
     ) -> ManagerAction {
         let p = palette_for(ui.theme().is_dark());
+        let composing = !ui.input().preedit.is_empty();
         let mut action = ManagerAction::None;
+
+        // Shortcut recording takes priority over tab switching when active.
+        if !composing {
+            if let Some(target) = self.recording_shortcut {
+                let captured = ui.input().shortcuts.first().copied();
+                if let Some(sc) = captured {
+                    let is_bare_esc = sc.key == KeyCode::Named(Key::Escape)
+                        && !sc.mods.cmd
+                        && !sc.mods.ctrl
+                        && !sc.mods.alt
+                        && !sc.mods.shift;
+                    if is_bare_esc {
+                        self.recording_shortcut = None;
+                    } else if !(sc.mods.cmd || sc.mods.ctrl || sc.mods.alt) {
+                        self.toast_message = Some("全局快捷键需包含 ⌘ / ⌃ / ⌥ 修饰键".to_string());
+                    } else if let Some(text) = sc.to_text() {
+                        let other = match target {
+                            RecordingShortcut::Picker => &self.settings_draft.manager_shortcut,
+                            RecordingShortcut::Manager => &self.settings_draft.picker_shortcut,
+                        };
+                        if other.eq_ignore_ascii_case(&text) {
+                            self.toast_message = Some("两个全局快捷键不能相同".to_string());
+                        } else {
+                            match target {
+                                RecordingShortcut::Picker => {
+                                    self.settings_draft.picker_shortcut = text;
+                                }
+                                RecordingShortcut::Manager => {
+                                    self.settings_draft.manager_shortcut = text;
+                                }
+                            }
+                            self.recording_shortcut = None;
+                            self.toast_message = Some(format!("已更新快捷键：{sc}"));
+                            action = ManagerAction::UpdateSettings(self.settings_draft.clone());
+                        }
+                    } else {
+                        self.toast_message = Some("不支持该按键组合，请换一个".to_string());
+                    }
+                }
+            } else if ui.shortcut_pressed(Shortcut::command('1')) {
+                self.tab = ManagerTab::History;
+            } else if ui.shortcut_pressed(Shortcut::command('2')) {
+                self.tab = ManagerTab::Storage;
+            } else if ui.shortcut_pressed(Shortcut::command('3')) {
+                self.tab = ManagerTab::Privacy;
+            } else if ui.key_pressed(Key::Escape) && self.pending_clear_scope.is_some() {
+                self.pending_clear_scope = None;
+            }
+        }
 
         if let Some(msg) = self.toast_message.take() {
             let _ = ui.toast(msg);
@@ -131,6 +189,7 @@ impl ManagerState {
                         ManagerTab::History,
                         IconName::Clock,
                         "历史与置顶",
+                        "⌘1",
                     );
                     nav_item(
                         ui,
@@ -139,6 +198,7 @@ impl ManagerState {
                         ManagerTab::Storage,
                         IconName::HardDrive,
                         "存储与清理",
+                        "⌘2",
                     );
                     nav_item(
                         ui,
@@ -147,6 +207,7 @@ impl ManagerState {
                         ManagerTab::Privacy,
                         IconName::ShieldCheck,
                         "隐私与通用",
+                        "⌘3",
                     );
                     ui.spacer();
 
@@ -777,11 +838,14 @@ impl ManagerState {
                             .style(Style::row().w_fill().items_center().justify_between().gap(10.0))
                             .children(|ui| {
                                 ui.text("快选弹窗快捷键").text_color(p.t1);
-                                let resp = ui
-                                    .text_input(&mut self.settings_draft.picker_shortcut)
-                                    .w(180.0)
-                                    .response();
-                                if resp.submitted() {
+                                if shortcut_recorder(
+                                    ui,
+                                    p,
+                                    &mut self.recording_shortcut,
+                                    RecordingShortcut::Picker,
+                                    &mut self.settings_draft.picker_shortcut,
+                                    "mod-shift-v",
+                                ) {
                                     dirty = true;
                                 }
                             });
@@ -789,11 +853,14 @@ impl ManagerState {
                             .style(Style::row().w_fill().items_center().justify_between().gap(10.0))
                             .children(|ui| {
                                 ui.text("管理面板快捷键").text_color(p.t1);
-                                let resp = ui
-                                    .text_input(&mut self.settings_draft.manager_shortcut)
-                                    .w(180.0)
-                                    .response();
-                                if resp.submitted() {
+                                if shortcut_recorder(
+                                    ui,
+                                    p,
+                                    &mut self.recording_shortcut,
+                                    RecordingShortcut::Manager,
+                                    &mut self.settings_draft.manager_shortcut,
+                                    "mod-alt-v",
+                                ) {
                                     dirty = true;
                                 }
                             });
@@ -820,9 +887,6 @@ impl ManagerState {
                             dirty = true;
                         }
                         if ui.switch(&mut self.settings_draft.launch_at_login, "登录 macOS 时自动启动").changed() {
-                            dirty = true;
-                        }
-                        if ui.button("应用快捷键").ghost().small().clicked() {
                             dirty = true;
                         }
                     });
@@ -981,6 +1045,7 @@ fn nav_item(
     target: ManagerTab,
     icon: IconName,
     label: &str,
+    hint: &str,
 ) {
     let active = *current == target;
     let (_, resp) = ui
@@ -1003,10 +1068,76 @@ fn nav_item(
             ui.text(label)
                 .text_color(if active { p.t1 } else { p.t2 })
                 .when(active, |t| t.font_medium());
+            ui.spacer();
+            ui.text(hint).text_sm().text_color(p.t3);
         });
     if resp.clicked() {
         *current = target;
     }
+}
+
+fn shortcut_recorder(
+    ui: &mut Ui<'_>,
+    p: InkPalette,
+    recording: &mut Option<RecordingShortcut>,
+    target: RecordingShortcut,
+    value: &mut String,
+    default_value: &str,
+) -> bool {
+    let is_recording = *recording == Some(target);
+    let mut reset = false;
+    let display = Shortcut::parse(value)
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| value.clone());
+    let btn_label = if is_recording {
+        "按下组合键… (Esc 取消)".to_string()
+    } else {
+        display
+    };
+    ui.row()
+        .style(Style::row().items_center().gap(4.0))
+        .children(|ui| {
+            let (_, resp) = ui
+                .row()
+                .style(
+                    Style::row()
+                        .items_center()
+                        .px(10.0)
+                        .py(5.0)
+                        .rounded(6.0)
+                        .bg(if is_recording { p.zhu_wash } else { p.s3 }),
+                )
+                .hover(move |s| {
+                    s.bg(if is_recording {
+                        p.zhu_wash
+                    } else {
+                        p.hover_wash
+                    })
+                })
+                .children_with_response(|ui| {
+                    ui.text(btn_label.as_str())
+                        .text_sm()
+                        .text_color(if is_recording { p.zhu } else { p.t1 });
+                });
+            if resp.clicked() {
+                *recording = if is_recording { None } else { Some(target) };
+            }
+            if value.as_str() != default_value
+                && ui
+                    .button("")
+                    .icon(IconName::Refresh)
+                    .icon_only()
+                    .ghost()
+                    .small()
+                    .tooltip("恢复默认快捷键")
+                    .clicked()
+            {
+                *value = default_value.to_string();
+                *recording = None;
+                reset = true;
+            }
+        });
+    reset
 }
 
 fn stat_tile(ui: &mut Ui<'_>, p: InkPalette, label: &str, value: String) {

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -72,7 +73,7 @@ pub struct CliplyApp {
     manager: Option<ManagerState>,
     paste_target: PasteTarget,
     thumbs: BoundedBitmapCache,
-    window_generation: u64,
+    inflight_thumbs: HashSet<(u64, i64)>,
     pending_open_picker: bool,
     pending_open_manager: bool,
     quota_warning: Option<String>,
@@ -102,7 +103,7 @@ impl CliplyApp {
             manager: None,
             paste_target: PasteTarget::None,
             thumbs: BoundedBitmapCache::default(),
-            window_generation: 1,
+            inflight_thumbs: HashSet::new(),
             pending_open_picker: false,
             pending_open_manager: false,
             quota_warning: None,
@@ -203,22 +204,44 @@ impl CliplyApp {
         };
 
         if self.registered_picker_chord.as_deref() != Some(settings.picker_shortcut.as_str()) {
-            if let Some(chord) = Shortcut::parse(&settings.picker_shortcut) {
-                if let Err(err) = shortcuts.register(chord, "Open Cliply quick picker") {
-                    eprintln!("[cliply] picker hotkey rejected ({chord}): {err}");
+            if let Some(new_chord) = Shortcut::parse(&settings.picker_shortcut) {
+                let prev_chord = self.picker_chord_id.take();
+                if let Some(old) = prev_chord {
+                    shortcuts.unregister(old);
+                }
+                if let Err(err) = shortcuts.register(new_chord, "Open Cliply quick picker") {
+                    eprintln!("[cliply] picker hotkey rejected ({new_chord}): {err}");
+                    if let Some(old) = prev_chord {
+                        let _ = shortcuts.register(old, "Open Cliply quick picker");
+                        self.picker_chord_id = Some(old);
+                    }
+                    if let Some(m) = self.manager.as_mut() {
+                        m.toast_message = Some(format!("快选快捷键 {new_chord} 已被占用"));
+                    }
                 } else {
                     self.registered_picker_chord = Some(settings.picker_shortcut.clone());
-                    self.picker_chord_id = Some(chord);
+                    self.picker_chord_id = Some(new_chord);
                 }
             }
         }
         if self.registered_manager_chord.as_deref() != Some(settings.manager_shortcut.as_str()) {
-            if let Some(chord) = Shortcut::parse(&settings.manager_shortcut) {
-                if let Err(err) = shortcuts.register(chord, "Open Cliply manager window") {
-                    eprintln!("[cliply] manager hotkey rejected ({chord}): {err}");
+            if let Some(new_chord) = Shortcut::parse(&settings.manager_shortcut) {
+                let prev_chord = self.manager_chord_id.take();
+                if let Some(old) = prev_chord {
+                    shortcuts.unregister(old);
+                }
+                if let Err(err) = shortcuts.register(new_chord, "Open Cliply manager window") {
+                    eprintln!("[cliply] manager hotkey rejected ({new_chord}): {err}");
+                    if let Some(old) = prev_chord {
+                        let _ = shortcuts.register(old, "Open Cliply manager window");
+                        self.manager_chord_id = Some(old);
+                    }
+                    if let Some(m) = self.manager.as_mut() {
+                        m.toast_message = Some(format!("管理面板快捷键 {new_chord} 已被占用"));
+                    }
                 } else {
                     self.registered_manager_chord = Some(settings.manager_shortcut.clone());
-                    self.manager_chord_id = Some(chord);
+                    self.manager_chord_id = Some(new_chord);
                 }
             }
         }
@@ -342,17 +365,20 @@ impl CliplyApp {
     }
 
     fn release_image_cache(&mut self) {
-        self.window_generation = self.window_generation.wrapping_add(1);
         self.thumbs.reset_generation();
+        self.inflight_thumbs.clear();
     }
 
-    fn schedule_thumb_decode(&self, item_id: i64) {
+    fn schedule_thumb_decode(&mut self, item_id: i64) {
         let Some(waker) = self.waker.clone() else {
             return;
         };
+        let generation = self.thumbs.generation();
+        if !self.inflight_thumbs.insert((generation, item_id)) {
+            return;
+        }
         let store = self.store.clone();
         let tx = self.tx.clone();
-        let generation = self.window_generation;
 
         thread::spawn(move || {
             let Ok(Some(detail)) = store.detail(item_id) else {
@@ -402,7 +428,7 @@ impl CliplyApp {
         let blob_path = blob_path.clone();
         let item_id = detail.summary.id;
         let tx = self.tx.clone();
-        let generation = self.window_generation;
+        let generation = self.thumbs.generation();
 
         thread::spawn(move || {
             let Ok(orig) = std::fs::read(&blob_path) else {
@@ -453,7 +479,7 @@ impl CliplyApp {
         }
     }
 
-    fn handle_paste(&mut self, id: i64, plain_only: bool) {
+    fn handle_paste(&mut self, id: i64, plain_only: bool, force_copy_only: bool) {
         let Ok(Some(detail)) = self.store.detail(id) else {
             return;
         };
@@ -462,7 +488,7 @@ impl CliplyApp {
             return;
         }
         let target = self.paste_target;
-        let auto_paste = self.store.settings().auto_paste;
+        let auto_paste = self.store.settings().auto_paste && !force_copy_only;
         let trusted = platform::ax_is_trusted();
 
         // Update recency in DB without blocking UI.
@@ -602,7 +628,11 @@ impl App for CliplyApp {
             }
         }
         if hk_manager {
-            self.open_manager(app);
+            if self.manager.is_some() {
+                self.close_manager(Some(app));
+            } else {
+                self.open_manager(app);
+            }
         }
 
         // 3. Drain background worker events
@@ -622,7 +652,8 @@ impl App for CliplyApp {
                     max_px,
                     bitmap,
                 } => {
-                    if generation == self.window_generation {
+                    self.inflight_thumbs.remove(&(generation, item_id));
+                    if generation == self.thumbs.generation() {
                         self.thumbs
                             .insert_if_current(generation, (item_id, max_px), bitmap);
                     }
@@ -633,7 +664,7 @@ impl App for CliplyApp {
                     bitmap,
                     for_manager,
                 } => {
-                    if generation == self.window_generation {
+                    if generation == self.thumbs.generation() {
                         if for_manager {
                             if let Some(m) = self.manager.as_mut() {
                                 if m.selected_id == Some(item_id) {
@@ -678,6 +709,7 @@ impl App for CliplyApp {
         if win == picker_window() {
             let settings = self.store.settings();
             let paused = settings.paused;
+            let auto_paste = settings.auto_paste;
             let prefer_plain = settings.prefer_plain_text;
             let ignore_next = self.ignore_next_once.load(Ordering::Acquire);
             let ax_trusted = platform::ax_is_trusted();
@@ -690,6 +722,7 @@ impl App for CliplyApp {
                     PickerViewContext {
                         paused,
                         ignore_next,
+                        auto_paste,
                         prefer_plain,
                         ax_trusted,
                         quota_warning: quota_warn.as_deref(),
@@ -704,8 +737,50 @@ impl App for CliplyApp {
             match action {
                 PickerAction::None => {}
                 PickerAction::QueryChanged => self.refresh_picker(),
-                PickerAction::Paste { id, plain_only } => {
-                    self.handle_paste(id, plain_only);
+                PickerAction::Paste {
+                    id,
+                    plain_only,
+                    force_copy_only,
+                } => {
+                    self.handle_paste(id, plain_only, force_copy_only);
+                    self.close_picker(None);
+                    ui.close_window();
+                }
+                PickerAction::ToggleAutoPaste => {
+                    let mut next = self.store.settings();
+                    next.auto_paste = !next.auto_paste;
+                    let enabled = next.auto_paste;
+                    self.apply_settings(next);
+                    if let Some(m) = self.manager.as_mut() {
+                        m.settings_draft = self.store.settings();
+                    }
+                    if let Some(p) = self.picker.as_mut() {
+                        p.status_hint = Some(if enabled {
+                            "已切换：自动粘贴".to_string()
+                        } else {
+                            "已切换：仅复制".to_string()
+                        });
+                    }
+                }
+                PickerAction::TogglePreferPlain => {
+                    let mut next = self.store.settings();
+                    next.prefer_plain_text = !next.prefer_plain_text;
+                    let plain = next.prefer_plain_text;
+                    self.apply_settings(next);
+                    if let Some(m) = self.manager.as_mut() {
+                        m.settings_draft = self.store.settings();
+                    }
+                    if let Some(p) = self.picker.as_mut() {
+                        p.status_hint = Some(if plain {
+                            "已切换：默认纯文本".to_string()
+                        } else {
+                            "已切换：保留原格式".to_string()
+                        });
+                    }
+                }
+                PickerAction::RequestAccessibility => {
+                    let _ = platform::ax_request_trust();
+                    platform::open_accessibility_settings();
                     self.close_picker(None);
                     ui.close_window();
                 }
@@ -810,7 +885,7 @@ impl App for CliplyApp {
                 }
                 ManagerAction::PurgeThumbs => {
                     if let Ok(bytes) = self.store.purge_thumbs() {
-                        self.thumbs.reset_generation();
+                        self.release_image_cache();
                         self.refresh_manager();
                         if let Some(m) = self.manager.as_mut() {
                             m.toast_message =

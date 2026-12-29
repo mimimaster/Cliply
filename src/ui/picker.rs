@@ -16,12 +16,27 @@ pub const PICKER_HEIGHT: f64 = 468.0;
 pub enum PickerAction {
     None,
     QueryChanged,
-    Paste { id: i64, plain_only: bool },
-    TogglePin { id: i64 },
-    Delete { id: i64 },
+    Paste {
+        id: i64,
+        plain_only: bool,
+        force_copy_only: bool,
+    },
+    ToggleAutoPaste,
+    TogglePreferPlain,
+    RequestAccessibility,
+    TogglePin {
+        id: i64,
+    },
+    Delete {
+        id: i64,
+    },
     OpenManager,
-    RequestPreview { id: i64 },
-    RequestThumb { id: i64 },
+    RequestPreview {
+        id: i64,
+    },
+    RequestThumb {
+        id: i64,
+    },
     Close,
 }
 
@@ -52,6 +67,7 @@ impl Default for PickerState {
 pub struct PickerViewContext<'a> {
     pub paused: bool,
     pub ignore_next: bool,
+    pub auto_paste: bool,
     pub prefer_plain: bool,
     pub ax_trusted: bool,
     pub quota_warning: Option<&'a str>,
@@ -107,6 +123,7 @@ impl PickerState {
         let PickerViewContext {
             paused,
             ignore_next,
+            auto_paste,
             prefer_plain,
             ax_trusted,
             quota_warning,
@@ -201,14 +218,40 @@ impl PickerState {
                         if let Some(warn) = quota_warning {
                             status_banner(ui, p, IconName::Warning, warn, true);
                         }
-                        if !ax_trusted {
-                            status_banner(
-                                ui,
-                                p,
-                                IconName::Info,
-                                "未授辅助功能权限：回车将复制（按 ⌘V 粘贴）",
-                                false,
-                            );
+                        if auto_paste && !ax_trusted {
+                            ui.row()
+                                .style(
+                                    Style::row()
+                                        .w_fill()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(6.0)
+                                        .px(10.0)
+                                        .py(5.0)
+                                        .bg(p.zhu_wash)
+                                        .rounded(6.0),
+                                )
+                                .children(|ui| {
+                                    ui.row()
+                                        .style(Style::row().items_center().gap(6.0))
+                                        .children(|ui| {
+                                            ui.icon(IconName::Info).size(13.0).text_color(p.zhu);
+                                            ui.text("未授辅助功能：回车将复制")
+                                                .text_sm()
+                                                .text_color(p.zhu);
+                                        });
+                                    ui.row()
+                                        .style(Style::row().items_center().gap(4.0))
+                                        .children(|ui| {
+                                            if ui.button("去授权").ghost().small().clicked() {
+                                                action = PickerAction::RequestAccessibility;
+                                            }
+                                            if ui.button("改用仅复制").ghost().small().clicked()
+                                            {
+                                                action = PickerAction::ToggleAutoPaste;
+                                            }
+                                        });
+                                });
                         }
                     });
 
@@ -272,6 +315,7 @@ impl PickerState {
                             action = PickerAction::Paste {
                                 id: item.id,
                                 plain_only: shift || prefer_plain,
+                                force_copy_only: false,
                             };
                         }
                     }
@@ -348,26 +392,86 @@ impl PickerState {
                             .w_fill()
                             .items_center()
                             .justify_between()
-                            .px(12.0)
-                            .py(6.0)
+                            .px(10.0)
+                            .py(5.0)
+                            .gap(6.0)
                             .bg(p.s1),
                     )
                     .children(|ui| {
                         let left = if let Some(ref msg) = self.status_hint {
                             msg.as_str()
+                        } else if auto_paste && ax_trusted {
+                            "↵ 粘贴 · ⇧↵ 纯文本 · ⌥↵ 复制"
                         } else {
-                            "↵ 粘贴 · ⇧↵ 纯文本 · ⌥␣ 预览"
+                            "↵ 复制 · ⇧↵ 纯文本"
                         };
                         ui.text(left).text_sm().text_color(p.t3);
-                        ui.text(format!("{} 条", self.total_count))
-                            .text_sm()
-                            .text_color(p.t3);
+                        ui.row()
+                            .style(Style::row().items_center().gap(4.0))
+                            .children(|ui| {
+                                let mode_label = if auto_paste {
+                                    "自动粘贴"
+                                } else {
+                                    "仅复制"
+                                };
+                                if ui
+                                    .button(mode_label)
+                                    .ghost()
+                                    .small()
+                                    .tooltip("切换粘贴模式 (⌘M)")
+                                    .clicked()
+                                {
+                                    action = PickerAction::ToggleAutoPaste;
+                                }
+                                let fmt_label = if prefer_plain {
+                                    "纯文本"
+                                } else {
+                                    "原格式"
+                                };
+                                if ui
+                                    .button(fmt_label)
+                                    .ghost()
+                                    .small()
+                                    .tooltip("切换默认纯文本 (⌘T)")
+                                    .clicked()
+                                {
+                                    action = PickerAction::TogglePreferPlain;
+                                }
+                                ui.text(format!("{} 条", self.total_count))
+                                    .text_sm()
+                                    .text_color(p.t3);
+                            });
                     });
 
                 // Keyboard bindings (strictly skipped during active IME composition)
                 if !composing && matches!(action, PickerAction::None) {
+                    const FILTERS: [FilterKind; 5] = [
+                        FilterKind::All,
+                        FilterKind::Text,
+                        FilterKind::Image,
+                        FilterKind::File,
+                        FilterKind::Pinned,
+                    ];
                     if ui.shortcut_pressed(Shortcut::command(',')) {
                         action = PickerAction::OpenManager;
+                    } else if ui.shortcut_pressed(Shortcut::command('m')) {
+                        action = PickerAction::ToggleAutoPaste;
+                    } else if ui.shortcut_pressed(Shortcut::command('t')) {
+                        action = PickerAction::TogglePreferPlain;
+                    } else if ui.shortcut_pressed(Shortcut::command(Key::Left))
+                        || ui.shortcut_pressed(Shortcut::new(Key::Tab).ctrl().shift())
+                    {
+                        let idx = FILTERS.iter().position(|f| *f == self.filter).unwrap_or(0);
+                        self.filter = FILTERS[(idx + FILTERS.len() - 1) % FILTERS.len()];
+                        self.selected_index = 0;
+                        action = PickerAction::QueryChanged;
+                    } else if ui.shortcut_pressed(Shortcut::command(Key::Right))
+                        || ui.shortcut_pressed(Shortcut::new(Key::Tab).ctrl())
+                    {
+                        let idx = FILTERS.iter().position(|f| *f == self.filter).unwrap_or(0);
+                        self.filter = FILTERS[(idx + 1) % FILTERS.len()];
+                        self.selected_index = 0;
+                        action = PickerAction::QueryChanged;
                     } else if ui.key_pressed(Key::Escape) {
                         if self.show_preview {
                             self.show_preview = false;
@@ -420,22 +524,57 @@ impl PickerState {
                         if let Some(id) = self.selected_id() {
                             action = PickerAction::Delete { id };
                         }
-                    } else if ui.key_pressed(Key::Enter) {
+                    } else if ui.shortcut_pressed(Shortcut::new(Key::Enter).alt()) {
                         if let Some(id) = self.selected_id() {
-                            let plain = ui.input().shift || prefer_plain;
                             action = PickerAction::Paste {
                                 id,
-                                plain_only: plain,
+                                plain_only: ui.input().shift || prefer_plain,
+                                force_copy_only: true,
+                            };
+                        }
+                    } else if ui.shortcut_pressed(Shortcut::new(Key::Enter).shift()) {
+                        if let Some(id) = self.selected_id() {
+                            action = PickerAction::Paste {
+                                id,
+                                plain_only: true,
+                                force_copy_only: false,
+                            };
+                        }
+                    } else if ui.key_pressed(Key::Enter) {
+                        if let Some(id) = self.selected_id() {
+                            action = PickerAction::Paste {
+                                id,
+                                plain_only: ui.input().shift || prefer_plain,
+                                force_copy_only: false,
                             };
                         }
                     } else {
                         for n in 1..=9u8 {
                             let ch = (b'0' + n) as char;
-                            if ui.shortcut_pressed(Shortcut::command(ch)) {
+                            if ui.shortcut_pressed(Shortcut::command(ch).alt()) {
                                 if let Some(item) = self.items.get((n - 1) as usize) {
                                     action = PickerAction::Paste {
                                         id: item.id,
-                                        plain_only: ui.input().shift || prefer_plain,
+                                        plain_only: prefer_plain,
+                                        force_copy_only: true,
+                                    };
+                                }
+                                break;
+                            } else if ui.shortcut_pressed(Shortcut::command(ch).shift()) {
+                                if let Some(item) = self.items.get((n - 1) as usize) {
+                                    action = PickerAction::Paste {
+                                        id: item.id,
+                                        plain_only: true,
+                                        force_copy_only: false,
+                                    };
+                                }
+                                break;
+                            } else if ui.shortcut_pressed(Shortcut::command(ch)) {
+                                if let Some(item) = self.items.get((n - 1) as usize) {
+                                    action = PickerAction::Paste {
+                                        id: item.id,
+                                        plain_only: prefer_plain,
+                                        force_copy_only: false,
                                     };
                                 }
                                 break;
