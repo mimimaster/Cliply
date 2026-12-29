@@ -1,0 +1,328 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to create or update (leave empty to use v<Cargo.toml version>)"
+        required: false
+        default: ""
+      draft:
+        description: "Create release as Draft so you can review notes before publishing"
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CLIPLY_DISABLE_UPDATE_CHECK: "1"
+
+jobs:
+  prepare:
+    name: Prepare release metadata
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      draft: ${{ steps.meta.outputs.draft }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version and validate tag
+        id: meta
+        shell: bash
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+        run: |
+          set -euo pipefail
+          VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [[ -z "$VERSION" ]]; then
+            echo "Error: could not read version from Cargo.toml" >&2
+            exit 1
+          fi
+
+          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            DRAFT="true"
+          else
+            TAG="${INPUT_RELEASE_TAG:-}"
+            if [[ -z "$TAG" ]]; then
+              TAG="v${VERSION}"
+            fi
+            DRAFT="${INPUT_DRAFT:-true}"
+          fi
+
+          if [[ "$TAG" != "v${VERSION}" ]]; then
+            echo "Error: release tag '${TAG}' does not match Cargo.toml version 'v${VERSION}'." >&2
+            echo "Update Cargo.toml version to match the tag before releasing." >&2
+            exit 1
+          fi
+
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "draft=${DRAFT}" >> "$GITHUB_OUTPUT"
+
+  build-macos:
+    name: Build macOS (${{ matrix.arch }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+            run_tests: true
+          - arch: x86_64
+            target: x86_64-apple-darwin
+            run_tests: false
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+          components: clippy, rustfmt
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-${{ matrix.arch }}
+
+      - name: Format, Clippy, and unit tests
+        if: matrix.run_tests
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked --all-targets
+
+      - name: Import Apple Developer ID certificate
+        id: sign
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${APPLE_CERTIFICATE:-}" || -z "${APPLE_CERTIFICATE_PASSWORD:-}" ]]; then
+            if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+              echo "Error: APPLE_CERTIFICATE and APPLE_CERTIFICATE_PASSWORD are required for tag releases." >&2
+              exit 1
+            fi
+            echo "Developer ID secrets not configured; falling back to ad-hoc signing for manual run."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          KEYCHAIN_PASS="$(openssl rand -hex 24)"
+          KEYCHAIN_PATH="$RUNNER_TEMP/cliply-signing.keychain-db"
+          CERT_PATH="$RUNNER_TEMP/cert.p12"
+
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+          rm -f "$CERT_PATH"
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Package macOS DMG
+        env:
+          CLIPLY_GOOGLE_CLIENT_ID: ${{ secrets.CLIPLY_GOOGLE_CLIENT_ID }}
+          CLIPLY_GOOGLE_CLIENT_SECRET: ${{ secrets.CLIPLY_GOOGLE_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          chmod +x scripts/package-macos.sh
+          if [[ "${{ steps.sign.outputs.signed }}" == "true" ]]; then
+            ./scripts/package-macos.sh --target "${{ matrix.target }}"
+          else
+            ./scripts/package-macos.sh --local --target "${{ matrix.target }}"
+          fi
+          ASSET="dist/Cliply-${{ needs.prepare.outputs.version }}-macos-${{ matrix.arch }}.dmg"
+          cp dist/Cliply.dmg "$ASSET"
+
+      - name: Notarize and staple DMG
+        if: steps.sign.outputs.signed == 'true'
+        env:
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${APPLE_API_KEY:-}" || -z "${APPLE_API_ISSUER:-}" || -z "${APPLE_API_KEY_P8:-}" ]]; then
+            if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+              echo "Error: APPLE_API_KEY, APPLE_API_ISSUER, and APPLE_API_KEY_P8 are required for tag releases." >&2
+              exit 1
+            fi
+            echo "Apple notarization API Key secrets not configured; skipping notarization for manual run."
+            exit 0
+          fi
+          KEY_PATH="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY}.p8"
+          trap 'rm -f "$KEY_PATH"' EXIT
+          printf '%s' "$APPLE_API_KEY_P8" > "$KEY_PATH"
+          chmod 600 "$KEY_PATH"
+
+          ASSET="dist/Cliply-${{ needs.prepare.outputs.version }}-macos-${{ matrix.arch }}.dmg"
+          xcrun notarytool submit "$ASSET" \
+            --key "$KEY_PATH" \
+            --key-id "$APPLE_API_KEY" \
+            --issuer "$APPLE_API_ISSUER" \
+            --wait
+          xcrun stapler staple "$ASSET"
+          xcrun stapler validate "$ASSET"
+
+      - name: Clean up temporary signing keychain
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/cliply-signing.keychain-db" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/cert.p12"
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-${{ matrix.arch }}
+          path: dist/Cliply-${{ needs.prepare.outputs.version }}-macos-${{ matrix.arch }}.dmg
+
+  build-windows:
+    name: Build Windows (x64)
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x64
+
+      - name: Clippy and unit tests
+        run: |
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked --all-targets
+
+      - name: Package Windows ZIP
+        shell: pwsh
+        env:
+          CLIPLY_GOOGLE_CLIENT_ID: ${{ secrets.CLIPLY_GOOGLE_CLIENT_ID }}
+          CLIPLY_GOOGLE_CLIENT_SECRET: ${{ secrets.CLIPLY_GOOGLE_CLIENT_SECRET }}
+        run: |
+          ./scripts/package-windows.ps1
+          $asset = "dist/Cliply-${{ needs.prepare.outputs.version }}-windows-x64.zip"
+          Copy-Item "dist/Cliply-windows-x64.zip" $asset -Force
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x64
+          path: dist/Cliply-${{ needs.prepare.outputs.version }}-windows-x64.zip
+
+  build-linux:
+    name: Build Linux (${{ matrix.arch }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential pkg-config libxkbcommon-dev libxkbcommon-x11-0 libfontconfig1-dev xvfb xclip
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-${{ matrix.arch }}
+
+      - name: Format, Clippy, and Xvfb tests
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+          xvfb-run -a cargo test --locked --all-targets
+
+      - name: Package Linux tarball
+        env:
+          CLIPLY_GOOGLE_CLIENT_ID: ${{ secrets.CLIPLY_GOOGLE_CLIENT_ID }}
+          CLIPLY_GOOGLE_CLIENT_SECRET: ${{ secrets.CLIPLY_GOOGLE_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          chmod +x scripts/package-linux.sh
+          ./scripts/package-linux.sh
+          ASSET="dist/Cliply-${{ needs.prepare.outputs.version }}-linux-${{ matrix.arch }}.tar.gz"
+          cp "dist/Cliply-linux-${{ matrix.arch }}.tar.gz" "$ASSET"
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-${{ matrix.arch }}
+          path: dist/Cliply-${{ needs.prepare.outputs.version }}-linux-${{ matrix.arch }}.tar.gz
+
+  publish:
+    name: Publish GitHub Release
+    needs: [prepare, build-macos, build-windows, build-linux]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all platform packages
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate unified SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum Cliply-* | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          DRAFT: ${{ needs.prepare.outputs.draft }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if IS_DRAFT="$(gh release view "$TAG" --json isDraft --jq '.isDraft' 2>/dev/null)"; then
+            if [[ "$IS_DRAFT" != "true" ]]; then
+              echo "Error: release '${TAG}' is already published; refusing to overwrite published release assets." >&2
+              exit 1
+            fi
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            ARGS=(release create "$TAG" release-assets/* --target "${GITHUB_SHA}" --title "Cliply ${TAG}" --generate-notes)
+            if [[ "$DRAFT" == "true" ]]; then
+              ARGS+=(--draft)
+            fi
+            gh "${ARGS[@]}"
+          fi

@@ -123,13 +123,13 @@ impl ClipboardStore {
         if meta.len() > MAX_CUSTOM_FONT_BYTES {
             return Err("字体文件超过 64 MB 上限".to_string());
         }
-        let mut header = [0u8; 4];
+        let mut header = [0u8; 12];
         {
             let mut file = fs::File::open(source).map_err(|e| format!("打开字体文件失败：{e}"))?;
             file.read_exact(&mut header)
                 .map_err(|e| format!("读取字体文件头失败：{e}"))?;
         }
-        if !is_supported_font_magic(&header) {
+        if !is_supported_font_header(&header, meta.len()) {
             return Err("不是有效的 TTF / OTF / TTC 字体文件".to_string());
         }
         let raw_name = source
@@ -142,12 +142,31 @@ impl ClipboardStore {
         let dir = self.fonts_dir();
         ensure_private_dir(&dir)?;
         let dest = dir.join(&file_name);
-        if dest != source {
-            fs::copy(source, &dest).map_err(|e| format!("保存字体文件失败：{e}"))?;
+        let same_file = fs::canonicalize(&dest)
+            .ok()
+            .zip(fs::canonicalize(source).ok())
+            .is_some_and(|(a, b)| a == b);
+        if !same_file {
+            // Write to a sibling temp file then atomically rename so overwriting an actively
+            // mmap'd font file never mutates the live inode or leaves a truncated font.
+            let tmp_name = format!(
+                ".{file_name}.{}.{}.tmp",
+                std::process::id(),
+                now_ms().max(0)
+            );
+            let tmp_path = dir.join(tmp_name);
+            if let Err(err) = fs::copy(source, &tmp_path) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!("保存字体文件失败：{err}"));
+            }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o600));
+                let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+            }
+            if let Err(err) = fs::rename(&tmp_path, &dest) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!("替换字体文件失败：{err}"));
             }
         }
         let display_name = dest
@@ -301,6 +320,86 @@ impl ClipboardStore {
 
     pub fn toggle_pin(&self, id: i64) -> Result<bool, String> {
         self.lock_inner().db.toggle_pin(id)
+    }
+
+    pub fn set_pinned_exact(&self, id: i64, pinned: bool) -> Result<bool, String> {
+        self.lock_inner().db.set_pinned_exact(id, pinned)
+    }
+
+    pub fn list_pinned_text_items(&self) -> Result<Vec<db::PinnedTextRecord>, String> {
+        let inner = self.lock_inner();
+        inner.db.list_pinned_text_items(&inner.blobs)
+    }
+
+    pub fn list_recent_text_items(
+        &self,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<db::PinnedTextRecord>, String> {
+        let inner = self.lock_inner();
+        inner
+            .db
+            .list_recent_text_items(limit, max_bytes, &inner.blobs)
+    }
+
+    pub fn list_recent_image_items(
+        &self,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<db::ImageSyncRecord>, String> {
+        self.lock_inner()
+            .db
+            .list_recent_image_items(limit, max_bytes)
+    }
+
+    pub fn max_item_id(&self) -> Result<i64, String> {
+        self.lock_inner().db.max_item_id()
+    }
+
+    pub fn read_image_bytes(
+        &self,
+        id: i64,
+    ) -> Result<Option<(db::ImageSyncRecord, Vec<u8>)>, String> {
+        let inner = self.lock_inner();
+        inner.db.read_image_bytes(id, &inner.blobs)
+    }
+
+    pub fn apply_remote_pinned_text(
+        &self,
+        plain_text: &str,
+        created_at_ms: i64,
+    ) -> Result<db::RemotePinApplyResult, String> {
+        self.apply_remote_text(plain_text, created_at_ms, true)
+    }
+
+    pub fn apply_remote_text(
+        &self,
+        plain_text: &str,
+        created_at_ms: i64,
+        pinned: bool,
+    ) -> Result<db::RemotePinApplyResult, String> {
+        let mut inner = self.lock_inner();
+        let StoreInner {
+            ref mut db,
+            ref blobs,
+            ref settings,
+            ..
+        } = *inner;
+        db.apply_remote_text(plain_text, created_at_ms, pinned, settings, blobs)
+    }
+
+    pub fn apply_remote_image(
+        &self,
+        payload: db::RemoteImagePayload,
+    ) -> Result<db::RemotePinApplyResult, String> {
+        let mut inner = self.lock_inner();
+        let StoreInner {
+            ref mut db,
+            ref blobs,
+            ref settings,
+            ..
+        } = *inner;
+        db.apply_remote_image(payload, settings, blobs)
     }
 
     pub fn delete(&self, id: i64) -> Result<bool, String> {
@@ -492,9 +591,18 @@ fn has_supported_font_ext(path: &Path) -> bool {
         .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "ttf" | "otf" | "ttc"))
 }
 
-fn is_supported_font_magic(header: &[u8; 4]) -> bool {
-    matches!(
-        header,
-        [0x00, 0x01, 0x00, 0x00] | b"true" | b"OTTO" | b"ttcf"
-    )
+fn is_supported_font_header(header: &[u8; 12], file_len: u64) -> bool {
+    let magic = &header[0..4];
+    match magic {
+        [0x00, 0x01, 0x00, 0x00] | b"true" | b"OTTO" => {
+            let num_tables = u16::from_be_bytes([header[4], header[5]]) as u64;
+            num_tables > 0 && file_len >= 12u64.saturating_add(num_tables.saturating_mul(16))
+        }
+        b"ttcf" => {
+            let num_fonts =
+                u32::from_be_bytes([header[8], header[9], header[10], header[11]]) as u64;
+            num_fonts > 0 && file_len >= 12u64.saturating_add(num_fonts.saturating_mul(4))
+        }
+        _ => false,
+    }
 }

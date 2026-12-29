@@ -6,14 +6,18 @@ use cpui_icons::IconName;
 
 use crate::contracts::{
     AppSettings, ClearScope, CustomFontEntry, FilterKind, ItemDetail, ItemKind, ItemSummary,
-    PanelStyle, StorageStats, ThemeMode, TrayClickAction, THUMB_MAX_PX,
+    PanelStyle, StorageStats, SyncProvider, SyncRuntimeSnapshot, ThemeMode, TrayClickAction,
+    THUMB_MAX_PX,
 };
 use crate::media::BoundedBitmapCache;
 use crate::platform;
+use crate::sync::engine::{SyncNotice, SyncNoticeTone};
 use crate::ui::shared::{
-    empty_state, filter_bar, format_bytes, icon_for_kind, row_meta_line, status_banner,
+    empty_state, filter_bar, format_bytes, format_relative_time, icon_for_kind, row_meta_line,
+    status_banner,
 };
 use crate::ui::theme::{palette_for_style, InkPalette};
+use crate::update::{UpdateCheckState, CURRENT_VERSION};
 
 pub const MANAGER_WIDTH: f64 = 860.0;
 pub const MANAGER_HEIGHT: f64 = 580.0;
@@ -31,6 +35,7 @@ pub enum ManagerTab {
     Storage,
     Settings,
     Privacy,
+    Sync,
 }
 
 pub enum ManagerAction {
@@ -40,12 +45,13 @@ pub enum ManagerAction {
     Copy { id: i64, plain_only: bool },
     TogglePin { id: i64 },
     Delete { id: i64 },
+    DeleteEverywhere { id: i64 },
     SaveImage { id: i64 },
     RevealFile { path: String },
     ClearScope { scope: ClearScope },
     PurgeThumbs,
     OpenDataDir,
-    UpdateSettings(AppSettings),
+    UpdateSettings(Box<AppSettings>),
     ImportFont(PathBuf),
     DeleteFont(String),
     RequestAccessibility,
@@ -53,6 +59,15 @@ pub enum ManagerAction {
     TogglePause,
     RequestThumbs(Vec<i64>),
     LoadMore,
+    SyncConnectGoogle,
+    SyncDisconnectGoogle,
+    SyncNow,
+    SyncEnablePassword(String),
+    SyncDisablePassword,
+    SyncClearCloud,
+    CheckUpdates,
+    OpenUpdateRelease(String),
+    SkipUpdateVersion(String),
 }
 
 pub struct ManagerState {
@@ -67,6 +82,12 @@ pub struct ManagerState {
     pub stats: StorageStats,
     pub settings_draft: AppSettings,
     pub custom_fonts: Vec<CustomFontEntry>,
+    pub sync_status: SyncRuntimeSnapshot,
+    pub update_state: UpdateCheckState,
+    pub sync_pwd_editing: bool,
+    pub sync_pwd_input_1: String,
+    pub sync_pwd_input_2: String,
+    pub pending_clear_cloud_confirm: bool,
     pub new_bundle_id: String,
     pub new_uti: String,
     pub pending_clear_scope: Option<ClearScope>,
@@ -74,6 +95,7 @@ pub struct ManagerState {
     pub recording_shortcut: Option<RecordingShortcut>,
     pub configured: bool,
     pub toast_message: Option<String>,
+    pub sync_toast: Option<SyncNotice>,
     pub last_revision: u64,
 }
 
@@ -82,6 +104,8 @@ impl ManagerState {
         settings: AppSettings,
         stats: StorageStats,
         custom_fonts: Vec<CustomFontEntry>,
+        sync_status: SyncRuntimeSnapshot,
+        update_state: UpdateCheckState,
     ) -> Self {
         Self {
             tab: ManagerTab::History,
@@ -95,6 +119,12 @@ impl ManagerState {
             stats,
             settings_draft: settings,
             custom_fonts,
+            sync_status,
+            update_state,
+            sync_pwd_editing: false,
+            sync_pwd_input_1: String::new(),
+            sync_pwd_input_2: String::new(),
+            pending_clear_cloud_confirm: false,
             new_bundle_id: String::new(),
             new_uti: String::new(),
             pending_clear_scope: None,
@@ -102,6 +132,7 @@ impl ManagerState {
             recording_shortcut: None,
             configured: false,
             toast_message: None,
+            sync_toast: None,
             last_revision: 0,
         }
     }
@@ -131,6 +162,15 @@ impl ManagerState {
             if !self.items.iter().any(|existing| existing.id == item.id) {
                 self.items.push(item);
             }
+        }
+    }
+
+    fn has_visible_update(&self) -> bool {
+        match &self.update_state {
+            UpdateCheckState::Available(info) => {
+                self.settings_draft.skipped_update_version.as_deref() != Some(info.version.as_str())
+            }
+            _ => false,
         }
     }
 
@@ -189,7 +229,9 @@ impl ManagerState {
                             }
                             self.recording_shortcut = None;
                             self.toast_message = Some(format!("已更新快捷键：{sc}"));
-                            action = ManagerAction::UpdateSettings(self.settings_draft.clone());
+                            action = ManagerAction::UpdateSettings(Box::new(
+                                self.settings_draft.clone(),
+                            ));
                         }
                     } else {
                         self.toast_message = Some("不支持该按键组合，请换一个".to_string());
@@ -203,13 +245,24 @@ impl ManagerState {
                 self.tab = ManagerTab::Settings;
             } else if ui.shortcut_pressed(Shortcut::command('4')) {
                 self.tab = ManagerTab::Privacy;
-            } else if ui.key_pressed(Key::Escape) && self.pending_clear_scope.is_some() {
+            } else if ui.shortcut_pressed(Shortcut::command('5')) {
+                self.tab = ManagerTab::Sync;
+            } else if ui.key_pressed(Key::Escape) {
                 self.pending_clear_scope = None;
+                self.pending_clear_cloud_confirm = false;
             }
         }
 
         if let Some(msg) = self.toast_message.take() {
             let _ = ui.toast(msg);
+        }
+        if let Some(notice) = self.sync_toast.take() {
+            let t = ui.toast(notice.message).key("cliply-sync");
+            let _ = match notice.tone {
+                SyncNoticeTone::Info => t,
+                SyncNoticeTone::Success => t.success(),
+                SyncNoticeTone::Error => t.danger(),
+            };
         }
 
         ui.row().style(Style::row().fill().bg(p.s2)).children(|ui| {
@@ -225,6 +278,7 @@ impl ManagerState {
                         });
 
                     ui.spacer();
+                    let settings_badge = self.has_visible_update().then_some("新");
                     nav_item(
                         ui,
                         p,
@@ -233,6 +287,7 @@ impl ManagerState {
                         IconName::Clock,
                         "历史与置顶",
                         "⌘1",
+                        None,
                     );
                     nav_item(
                         ui,
@@ -242,6 +297,7 @@ impl ManagerState {
                         IconName::HardDrive,
                         "存储与清理",
                         "⌘2",
+                        None,
                     );
                     nav_item(
                         ui,
@@ -251,6 +307,7 @@ impl ManagerState {
                         IconName::Settings,
                         "设置",
                         "⌘3",
+                        settings_badge,
                     );
                     nav_item(
                         ui,
@@ -260,6 +317,17 @@ impl ManagerState {
                         IconName::ShieldCheck,
                         "隐私与权限",
                         "⌘4",
+                        None,
+                    );
+                    nav_item(
+                        ui,
+                        p,
+                        &mut self.tab,
+                        ManagerTab::Sync,
+                        IconName::Cloud,
+                        "数据同步",
+                        "⌘5",
+                        None,
                     );
                     ui.spacer();
 
@@ -307,6 +375,12 @@ impl ManagerState {
                 }
                 ManagerTab::Privacy => {
                     let a = self.render_privacy_tab(ui, p, ax_trusted);
+                    if !matches!(a, ManagerAction::None) {
+                        action = a;
+                    }
+                }
+                ManagerTab::Sync => {
+                    let a = self.render_sync_tab(ui, p);
                     if !matches!(a, ManagerAction::None) {
                         action = a;
                     }
@@ -698,11 +772,28 @@ impl ManagerState {
                             action = ManagerAction::SaveImage { id: s.id };
                         }
                         ui.spacer();
+                        if s.pinned
+                            && self.settings_draft.sync.provider.is_enabled()
+                            && !self.settings_draft.sync.paused
+                            && self.sync_status.connected
+                            && !self.sync_status.needs_password_unlock
+                            && matches!(s.kind, ItemKind::Text | ItemKind::Link)
+                            && ui
+                                .button("全端删除")
+                                .icon(IconName::Cloud)
+                                .ghost()
+                                .small()
+                                .tooltip("从本机与所有同步设备删除该置顶记录")
+                                .clicked()
+                        {
+                            action = ManagerAction::DeleteEverywhere { id: s.id };
+                        }
                         if ui
                             .button("删除")
                             .icon(IconName::Trash)
                             .danger()
                             .small()
+                            .tooltip("仅从本机删除")
                             .clicked()
                         {
                             action = ManagerAction::Delete { id: s.id };
@@ -794,21 +885,24 @@ impl ManagerState {
                             .style(Style::row().w_fill().items_center().justify_between())
                             .children(|ui| {
                                 ui.text("非置顶最大条数").text_color(p.t1);
-                                let mut v = self.settings_draft.max_items as f64;
-                                if ui
-                                    .select(
-                                        &mut v,
-                                        &[
-                                            (100.0, "100 条"),
-                                            (500.0, "500 条"),
-                                            (2000.0, "2000 条"),
-                                            (10000.0, "10000 条"),
-                                            (100000.0, "10 万条"),
-                                        ],
-                                    )
-                                    .changed()
-                                {
-                                    self.settings_draft.max_items = v as usize;
+                                let mut v = self.settings_draft.max_items;
+                                let mut item_opts: Vec<(usize, String)> = vec![
+                                    (100, "100 条".to_string()),
+                                    (500, "500 条".to_string()),
+                                    (2000, "2000 条".to_string()),
+                                    (10_000, "10000 条".to_string()),
+                                    (100_000, "10 万条".to_string()),
+                                ];
+                                if !item_opts.iter().any(|(val, _)| *val == v) {
+                                    item_opts.push((v, format!("{v} 条")));
+                                    item_opts.sort_by_key(|(val, _)| *val);
+                                }
+                                let item_refs: Vec<(usize, &str)> = item_opts
+                                    .iter()
+                                    .map(|(val, l)| (*val, l.as_str()))
+                                    .collect();
+                                if ui.select(&mut v, &item_refs).changed() {
+                                    self.settings_draft.max_items = v;
                                     dirty = true;
                                 }
                             });
@@ -839,19 +933,27 @@ impl ManagerState {
                             .children(|ui| {
                                 ui.text("总磁盘上限").text_color(p.t1);
                                 let mut mb = self.settings_draft.max_disk_mb;
-                                if ui
-                                    .select(
-                                        &mut mb,
-                                        &[
-                                            (128, "128 MB"),
-                                            (512, "512 MB"),
-                                            (1024, "1 GB"),
-                                            (4096, "4 GB"),
-                                            (10240, "10 GB"),
-                                        ],
-                                    )
-                                    .changed()
-                                {
+                                let mut disk_opts: Vec<(u64, String)> = vec![
+                                    (128, "128 MB".to_string()),
+                                    (512, "512 MB".to_string()),
+                                    (1024, "1 GB".to_string()),
+                                    (4096, "4 GB".to_string()),
+                                    (10240, "10 GB".to_string()),
+                                ];
+                                if !disk_opts.iter().any(|(val, _)| *val == mb) {
+                                    let label = if mb >= 1024 && mb.is_multiple_of(1024) {
+                                        format!("{} GB", mb / 1024)
+                                    } else {
+                                        format!("{mb} MB")
+                                    };
+                                    disk_opts.push((mb, label));
+                                    disk_opts.sort_by_key(|(val, _)| *val);
+                                }
+                                let disk_refs: Vec<(u64, &str)> = disk_opts
+                                    .iter()
+                                    .map(|(val, l)| (*val, l.as_str()))
+                                    .collect();
+                                if ui.select(&mut mb, &disk_refs).changed() {
                                     self.settings_draft.max_disk_mb = mb;
                                     dirty = true;
                                 }
@@ -918,7 +1020,7 @@ impl ManagerState {
             });
 
         if dirty {
-            return ManagerAction::UpdateSettings(self.settings_draft.clone());
+            return ManagerAction::UpdateSettings(Box::new(self.settings_draft.clone()));
         }
         action
     }
@@ -1165,13 +1267,148 @@ impl ManagerState {
                             dirty = true;
                         }
                     });
+
+                // About & software updates
+                let update_state = self.update_state.clone();
+                let skipped_ver = self.settings_draft.skipped_update_version.clone();
+                ui.column()
+                    .style(
+                        Style::column()
+                            .w_fill()
+                            .p(14.0)
+                            .gap(10.0)
+                            .bg(p.s2)
+                            .rounded(10.0),
+                    )
+                    .children(|ui| {
+                        ui.text("关于与更新").font_medium().text_color(p.t2);
+                        ui.row()
+                            .style(
+                                Style::row()
+                                    .w_fill()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(10.0),
+                            )
+                            .children(|ui| {
+                                ui.column().style(Style::column().gap(2.0)).children(|ui| {
+                                    ui.text(format!("Cliply v{CURRENT_VERSION}"))
+                                        .font_medium()
+                                        .text_color(p.t1);
+                                    match &update_state {
+                                        UpdateCheckState::Idle => {
+                                            ui.text("通过 GitHub Releases 检查更新")
+                                                .text_sm()
+                                                .text_color(p.t3);
+                                        }
+                                        UpdateCheckState::Checking => {
+                                            ui.text("正在检查新版本…").text_sm().text_color(p.t2);
+                                        }
+                                        UpdateCheckState::UpToDate { checked_at_ms } => {
+                                            ui.text(format!(
+                                                "已是最新版本 · {}",
+                                                format_relative_time(*checked_at_ms)
+                                            ))
+                                            .text_sm()
+                                            .text_color(p.pine);
+                                        }
+                                        UpdateCheckState::Available(info) => {
+                                            let skipped = skipped_ver.as_deref()
+                                                == Some(info.version.as_str());
+                                            let status = if skipped {
+                                                format!("发现新版本 v{}（已跳过）", info.version)
+                                            } else {
+                                                format!("发现新版本 v{}", info.version)
+                                            };
+                                            ui.text(status).text_sm().text_color(if skipped {
+                                                p.t3
+                                            } else {
+                                                p.zhu
+                                            });
+                                        }
+                                        UpdateCheckState::Failed(err) => {
+                                            ui.text(err.as_str()).text_sm().text_color(p.danger);
+                                        }
+                                    }
+                                });
+                                if matches!(update_state, UpdateCheckState::Checking) {
+                                    ui.text("检查中…").text_sm().text_color(p.t3);
+                                } else if ui
+                                    .button("检查更新")
+                                    .icon(IconName::Refresh)
+                                    .small()
+                                    .clicked()
+                                {
+                                    action = ManagerAction::CheckUpdates;
+                                }
+                            });
+
+                        if ui
+                            .switch(
+                                &mut self.settings_draft.auto_check_updates,
+                                "启动时自动检查更新（每 24 小时）",
+                            )
+                            .changed()
+                        {
+                            dirty = true;
+                        }
+
+                        if let UpdateCheckState::Available(info) = &update_state {
+                            let is_skipped = skipped_ver.as_deref() == Some(info.version.as_str());
+                            ui.row()
+                                .style(
+                                    Style::row()
+                                        .w_fill()
+                                        .p(10.0)
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(10.0)
+                                        .bg(p.s3)
+                                        .rounded(8.0),
+                                )
+                                .children(|ui| {
+                                    ui.column().style(Style::column().gap(2.0)).children(|ui| {
+                                        ui.text(format!("新版本 {}", info.tag_name))
+                                            .font_medium()
+                                            .text_color(p.t1);
+                                        if !info.summary.is_empty() {
+                                            ui.text(info.summary.as_str())
+                                                .text_sm()
+                                                .text_color(p.t2);
+                                        }
+                                    });
+                                    ui.row()
+                                        .style(Style::row().items_center().gap(6.0))
+                                        .children(|ui| {
+                                            if !is_skipped
+                                                && ui.button("跳过此版本").ghost().small().clicked()
+                                            {
+                                                action = ManagerAction::SkipUpdateVersion(
+                                                    info.version.clone(),
+                                                );
+                                            }
+                                            if ui
+                                                .button("前往下载")
+                                                .icon(IconName::ExternalLink)
+                                                .primary()
+                                                .small()
+                                                .clicked()
+                                            {
+                                                action = ManagerAction::OpenUpdateRelease(
+                                                    info.release_url.clone(),
+                                                );
+                                            }
+                                        });
+                                });
+                        }
+                    });
             });
 
         if !matches!(action, ManagerAction::None) {
             return action;
         }
         if dirty {
-            return ManagerAction::UpdateSettings(self.settings_draft.clone());
+            return ManagerAction::UpdateSettings(Box::new(self.settings_draft.clone()));
         }
         ManagerAction::None
     }
@@ -1361,12 +1598,482 @@ impl ManagerState {
             });
 
         if dirty {
-            return ManagerAction::UpdateSettings(self.settings_draft.clone());
+            return ManagerAction::UpdateSettings(Box::new(self.settings_draft.clone()));
+        }
+        action
+    }
+
+    fn render_sync_tab(&mut self, ui: &mut Ui<'_>, p: InkPalette) -> ManagerAction {
+        let mut action = ManagerAction::None;
+        let mut dirty = false;
+
+        let provider = self.settings_draft.sync.provider;
+        let same_provider = self.sync_status.provider == provider;
+        let is_connected = provider.is_enabled() && same_provider && self.sync_status.connected;
+        if same_provider && self.sync_status.needs_password_unlock && !self.sync_pwd_editing {
+            self.sync_pwd_editing = true;
+        }
+
+        ui.scroll()
+            .fill()
+            .style(Style::column().fill().p(24.0).gap(16.0).bg(p.s3))
+            .children(|ui| {
+                ui.text("数据同步").font_semibold().text_color(p.t1);
+
+                // Card 1: Service selector & Account row
+                ui.column()
+                    .style(
+                        Style::column()
+                            .w_fill()
+                            .p(14.0)
+                            .gap(12.0)
+                            .bg(p.s2)
+                            .rounded(10.0),
+                    )
+                    .children(|ui| {
+                        ui.row()
+                            .style(
+                                Style::row()
+                                    .w_fill()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(10.0),
+                            )
+                            .children(|ui| {
+                                ui.text("同步服务").text_color(p.t1);
+                                let mut prov = self.settings_draft.sync.provider;
+                                if ui
+                                    .select(
+                                        &mut prov,
+                                        &[
+                                            (
+                                                SyncProvider::LocalOnly,
+                                                SyncProvider::LocalOnly.label_zh(),
+                                            ),
+                                            (
+                                                SyncProvider::GoogleDrive,
+                                                SyncProvider::GoogleDrive.label_zh(),
+                                            ),
+                                            (SyncProvider::ICloud, SyncProvider::ICloud.label_zh()),
+                                        ],
+                                    )
+                                    .changed()
+                                {
+                                    self.settings_draft.sync.provider = prov;
+                                    self.sync_status = SyncRuntimeSnapshot {
+                                        provider: prov,
+                                        ..Default::default()
+                                    };
+                                    self.sync_pwd_editing = false;
+                                    self.sync_pwd_input_1.clear();
+                                    self.sync_pwd_input_2.clear();
+                                    self.pending_clear_cloud_confirm = false;
+                                    dirty = true;
+                                }
+                            });
+
+                        match provider {
+                            SyncProvider::LocalOnly => {}
+                            SyncProvider::GoogleDrive => {
+                                if !is_connected {
+                                    ui.row()
+                                        .style(
+                                            Style::row()
+                                                .w_fill()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(10.0),
+                                        )
+                                        .children(|ui| {
+                                            let hint = if self.sync_status.authorizing {
+                                                "正在等待浏览器完成授权…"
+                                            } else {
+                                                "未登录 Google 账号"
+                                            };
+                                            ui.text(hint).text_sm().text_color(p.t2);
+                                            if !self.sync_status.authorizing
+                                                && ui
+                                                    .button("登录 Google 账号")
+                                                    .icon(IconName::Cloud)
+                                                    .primary()
+                                                    .small()
+                                                    .clicked()
+                                            {
+                                                action = ManagerAction::SyncConnectGoogle;
+                                            }
+                                        });
+                                } else {
+                                    let account_name = self
+                                        .sync_status
+                                        .account_label
+                                        .as_deref()
+                                        .unwrap_or("Google Drive");
+                                    let (status_line, status_color) = sync_status_subtitle(
+                                        self.settings_draft.sync.paused,
+                                        &self.sync_status,
+                                        p,
+                                    );
+                                    ui.row()
+                                        .style(
+                                            Style::row()
+                                                .w_fill()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(10.0),
+                                        )
+                                        .children(|ui| {
+                                            ui.column().style(Style::column().gap(2.0)).children(
+                                                |ui| {
+                                                    ui.text(account_name)
+                                                        .font_medium()
+                                                        .text_color(p.t1);
+                                                    ui.text(status_line)
+                                                        .text_sm()
+                                                        .text_color(status_color);
+                                                },
+                                            );
+                                            ui.row()
+                                                .style(Style::row().items_center().gap(6.0))
+                                                .children(|ui| {
+                                                    let sync_label = if self.sync_status.syncing {
+                                                        "同步中…"
+                                                    } else {
+                                                        "立即同步"
+                                                    };
+                                                    if !self.sync_status.syncing
+                                                        && ui
+                                                            .button(sync_label)
+                                                            .icon(IconName::Refresh)
+                                                            .small()
+                                                            .clicked()
+                                                    {
+                                                        action = ManagerAction::SyncNow;
+                                                    } else if self.sync_status.syncing {
+                                                        ui.text(sync_label)
+                                                            .text_sm()
+                                                            .text_color(p.t3);
+                                                    }
+                                                    if ui.button("退出").ghost().small().clicked()
+                                                    {
+                                                        action =
+                                                            ManagerAction::SyncDisconnectGoogle;
+                                                    }
+                                                });
+                                        });
+                                }
+                            }
+                            SyncProvider::ICloud => {
+                                if !is_connected {
+                                    if same_provider {
+                                        if let Some(err) = self.sync_status.last_error.as_deref() {
+                                            ui.text(err).text_sm().text_color(p.danger);
+                                        } else {
+                                            ui.text("正在检测本机 iCloud 状态…")
+                                                .text_sm()
+                                                .text_color(p.t3);
+                                        }
+                                    } else {
+                                        ui.text("正在检测本机 iCloud 状态…")
+                                            .text_sm()
+                                            .text_color(p.t3);
+                                    }
+                                } else {
+                                    let (status_line, status_color) = sync_status_subtitle(
+                                        self.settings_draft.sync.paused,
+                                        &self.sync_status,
+                                        p,
+                                    );
+                                    ui.row()
+                                        .style(
+                                            Style::row()
+                                                .w_fill()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(10.0),
+                                        )
+                                        .children(|ui| {
+                                            ui.column().style(Style::column().gap(2.0)).children(
+                                                |ui| {
+                                                    ui.text("本机 iCloud")
+                                                        .font_medium()
+                                                        .text_color(p.t1);
+                                                    ui.text(status_line)
+                                                        .text_sm()
+                                                        .text_color(status_color);
+                                                },
+                                            );
+                                            if self.sync_status.syncing {
+                                                ui.text("同步中…").text_sm().text_color(p.t3);
+                                            } else if ui
+                                                .button("立即同步")
+                                                .icon(IconName::Refresh)
+                                                .small()
+                                                .clicked()
+                                            {
+                                                action = ManagerAction::SyncNow;
+                                            }
+                                        });
+                                }
+                            }
+                        }
+
+                        if !is_connected && same_provider {
+                            if let Some(ref err) = self.sync_status.last_error {
+                                if provider != SyncProvider::ICloud {
+                                    ui.text(err.as_str()).text_sm().text_color(p.danger);
+                                }
+                            }
+                        }
+                    });
+
+                if is_connected {
+                    // Card 2: Sync scope (3 clean switches + pause)
+                    ui.column()
+                        .style(
+                            Style::column()
+                                .w_fill()
+                                .p(14.0)
+                                .gap(10.0)
+                                .bg(p.s2)
+                                .rounded(10.0),
+                        )
+                        .children(|ui| {
+                            if ui
+                                .switch(
+                                    &mut self.settings_draft.sync.sync_pinned,
+                                    "同步置顶文本与链接",
+                                )
+                                .changed()
+                            {
+                                dirty = true;
+                            }
+                            if ui
+                                .switch(
+                                    &mut self.settings_draft.sync.sync_history,
+                                    "同步最近文本与链接（最近 200 条，单条 ≤ 128 KB）",
+                                )
+                                .changed()
+                            {
+                                dirty = true;
+                            }
+                            if ui
+                                .switch(
+                                    &mut self.settings_draft.sync.sync_images,
+                                    "同步最近图片（最近 50 张，单张 ≤ 4 MB）",
+                                )
+                                .changed()
+                            {
+                                dirty = true;
+                            }
+                            if ui
+                                .switch(&mut self.settings_draft.sync.paused, "暂停云同步")
+                                .changed()
+                            {
+                                dirty = true;
+                            }
+                        });
+
+                    // Card 3: Optional sync password protection (Scheme 1)
+                    ui.column()
+                        .style(
+                            Style::column()
+                                .w_fill()
+                                .p(14.0)
+                                .gap(10.0)
+                                .bg(p.s2)
+                                .rounded(10.0),
+                        )
+                        .children(|ui| {
+                            ui.row()
+                                .style(
+                                    Style::row()
+                                        .w_fill()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(8.0),
+                                )
+                                .children(|ui| {
+                                    let mut pwd_on = self.sync_status.password_enabled
+                                        || self.settings_draft.sync.password_protected
+                                        || self.sync_pwd_editing;
+                                    if ui.switch(&mut pwd_on, "同步密码保护").changed() {
+                                        if pwd_on {
+                                            self.sync_pwd_editing = true;
+                                        } else if self.sync_status.password_enabled
+                                            || self.settings_draft.sync.password_protected
+                                        {
+                                            self.sync_pwd_editing = false;
+                                            self.sync_pwd_input_1.clear();
+                                            self.sync_pwd_input_2.clear();
+                                            action = ManagerAction::SyncDisablePassword;
+                                        } else {
+                                            self.sync_pwd_editing = false;
+                                            self.sync_pwd_input_1.clear();
+                                            self.sync_pwd_input_2.clear();
+                                        }
+                                    }
+                                    if self.sync_status.password_enabled && !self.sync_pwd_editing {
+                                        ui.row()
+                                            .style(Style::row().items_center().gap(8.0))
+                                            .children(|ui| {
+                                                ui.text("已开启").text_sm().text_color(p.pine);
+                                                if ui.button("修改密码").ghost().small().clicked()
+                                                {
+                                                    self.sync_pwd_editing = true;
+                                                }
+                                            });
+                                    }
+                                });
+
+                            if self.sync_pwd_editing {
+                                ui.row()
+                                    .style(Style::row().w_fill().gap(8.0))
+                                    .children(|ui| {
+                                        ui.text_input(&mut self.sync_pwd_input_1)
+                                            .password()
+                                            .placeholder("输入同步密码（至少 6 位）")
+                                            .w_fill();
+                                        ui.text_input(&mut self.sync_pwd_input_2)
+                                            .password()
+                                            .placeholder("再次确认密码")
+                                            .w_fill();
+                                    });
+                                ui.row()
+                                    .style(
+                                        Style::row()
+                                            .w_fill()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(8.0),
+                                    )
+                                    .children(|ui| {
+                                        ui.text("换设备登录同一账号后输入此密码即可解锁")
+                                            .text_sm()
+                                            .text_color(p.t3);
+                                        ui.row().style(Style::row().gap(6.0)).children(|ui| {
+                                            if ui.button("取消").ghost().small().clicked() {
+                                                self.sync_pwd_editing = false;
+                                                self.sync_pwd_input_1.clear();
+                                                self.sync_pwd_input_2.clear();
+                                            }
+                                            if ui.button("启用加密").primary().small().clicked()
+                                            {
+                                                let p1 = self.sync_pwd_input_1.clone();
+                                                let p2 = self.sync_pwd_input_2.clone();
+                                                if p1.chars().count() < 6 {
+                                                    self.toast_message =
+                                                        Some("同步密码至少需要 6 位".to_string());
+                                                } else if p1 != p2 {
+                                                    self.toast_message =
+                                                        Some("两次输入的密码不一致".to_string());
+                                                } else {
+                                                    action = ManagerAction::SyncEnablePassword(p1);
+                                                }
+                                            }
+                                        });
+                                    });
+                            }
+                        });
+
+                    if let Some(ref err) = self.sync_status.last_error {
+                        ui.text(err.as_str()).text_sm().text_color(p.danger);
+                    }
+
+                    // Footer danger row (clean right-aligned link expanding to confirmation strip)
+                    if self.pending_clear_cloud_confirm {
+                        ui.row()
+                            .style(
+                                Style::row()
+                                    .w_fill()
+                                    .p(12.0)
+                                    .items_center()
+                                    .justify_between()
+                                    .bg(p.s2)
+                                    .rounded(10.0),
+                            )
+                            .children(|ui| {
+                                ui.text("确认清除云端同步数据？（保留本机全部记录）")
+                                    .text_sm()
+                                    .text_color(p.danger);
+                                ui.row().style(Style::row().gap(6.0)).children(|ui| {
+                                    if ui.button("取消").ghost().small().clicked() {
+                                        self.pending_clear_cloud_confirm = false;
+                                    }
+                                    if ui.button("确认清除").danger().small().clicked() {
+                                        self.pending_clear_cloud_confirm = false;
+                                        action = ManagerAction::SyncClearCloud;
+                                    }
+                                });
+                            });
+                    } else {
+                        ui.row()
+                            .style(Style::row().w_fill().justify_end())
+                            .children(|ui| {
+                                if ui.button("清除云端同步数据…").ghost().small().clicked()
+                                {
+                                    self.pending_clear_cloud_confirm = true;
+                                }
+                            });
+                    }
+                }
+            });
+
+        if dirty {
+            return ManagerAction::UpdateSettings(Box::new(self.settings_draft.clone()));
         }
         action
     }
 }
 
+fn sync_counts_summary(snap: &SyncRuntimeSnapshot) -> String {
+    let total = snap.total_synced_count();
+    if total == 0 {
+        return "0 条".to_string();
+    }
+    let mut parts = Vec::with_capacity(3);
+    if snap.synced_pinned_count > 0 {
+        parts.push(format!("置顶 {}", snap.synced_pinned_count));
+    }
+    if snap.synced_history_count > 0 {
+        parts.push(format!("文本 {}", snap.synced_history_count));
+    }
+    if snap.synced_images_count > 0 {
+        parts.push(format!("图片 {}", snap.synced_images_count));
+    }
+    format!("共 {total} 条（{}）", parts.join(" · "))
+}
+
+fn sync_status_subtitle(
+    paused: bool,
+    snap: &SyncRuntimeSnapshot,
+    p: InkPalette,
+) -> (String, Color) {
+    if snap.syncing {
+        return ("正在同步…".to_string(), p.t2);
+    }
+    if snap.last_error.is_some() {
+        return ("同步异常".to_string(), p.danger);
+    }
+    let summary = sync_counts_summary(snap);
+    if paused {
+        return (format!("已暂停 · {summary}"), p.t3);
+    }
+    if snap.pending_ops > 0 {
+        return (
+            format!("待同步 {} 条 · {summary}", snap.pending_ops),
+            p.pine,
+        );
+    }
+    if let Some(ts) = snap.last_sync_at_ms {
+        return (
+            format!("已同步 · {} · {summary}", format_relative_time(ts)),
+            p.pine,
+        );
+    }
+    (format!("已连接 · {summary}"), p.pine)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn nav_item(
     ui: &mut Ui<'_>,
     p: InkPalette,
@@ -1375,6 +2082,7 @@ fn nav_item(
     icon: IconName,
     label: &str,
     hint: &str,
+    badge: Option<&str>,
 ) {
     let active = *current == target;
     let (_, resp) = ui
@@ -1398,7 +2106,11 @@ fn nav_item(
                 .text_color(if active { p.t1 } else { p.t2 })
                 .when(active, |t| t.font_medium());
             ui.spacer();
-            ui.text(hint).text_sm().text_color(p.t3);
+            if let Some(tag) = badge {
+                ui.text(tag).text_sm().font_semibold().text_color(p.zhu);
+            } else {
+                ui.text(hint).text_sm().text_color(p.t3);
+            }
         });
     if resp.clicked() {
         *current = target;

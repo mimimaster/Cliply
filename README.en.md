@@ -14,7 +14,7 @@
 
 </div>
 
-Built with **Rust + CPUI** pure-CPU native rendering — no Electron, no WebView, no telemetry, no network calls, and **no Screen Recording permission**.
+Built with **Rust + CPUI** pure-CPU native rendering — no Electron, no WebView, no telemetry, local-only with zero network calls by default (optional E2E-encrypted cloud sync, off by default), and **no Screen Recording permission**.
 
 ---
 

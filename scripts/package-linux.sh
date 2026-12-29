@@ -48,9 +48,10 @@ cat > "$STAGE/install.sh" <<'INSTALL'
 set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
+DATA_HOME="${XDG_DATA_HOME:-${HOME}/.local/share}"
 BIN_DIR="${HOME}/.local/bin"
-APP_DIR="${HOME}/.local/share/applications"
-ICON_DIR="${HOME}/.local/share/icons/hicolor/512x512/apps"
+APP_DIR="${DATA_HOME}/applications"
+ICON_DIR="${DATA_HOME}/icons/hicolor/512x512/apps"
 
 mkdir -p "$BIN_DIR" "$APP_DIR" "$ICON_DIR"
 install -m 755 "$DIR/cliply" "$BIN_DIR/cliply"
@@ -71,11 +72,16 @@ cat > "$STAGE/uninstall.sh" <<'UNINSTALL'
 #!/usr/bin/env bash
 set -euo pipefail
 
+DATA_HOME="${XDG_DATA_HOME:-${HOME}/.local/share}"
+CONFIG_HOME="${XDG_CONFIG_HOME:-${HOME}/.config}"
 rm -f "${HOME}/.local/bin/cliply" \
+      "${DATA_HOME}/applications/cliply.desktop" \
+      "${DATA_HOME}/icons/hicolor/512x512/apps/cliply.png" \
       "${HOME}/.local/share/applications/cliply.desktop" \
       "${HOME}/.local/share/icons/hicolor/512x512/apps/cliply.png" \
+      "${CONFIG_HOME}/autostart/cliply.desktop" \
       "${HOME}/.config/autostart/cliply.desktop"
-echo "Uninstalled Cliply binary and desktop entry (data in ~/.local/share/cliply kept)."
+echo "Uninstalled Cliply binary and desktop entry (data in ${DATA_HOME}/cliply kept)."
 UNINSTALL
 chmod +x "$STAGE/uninstall.sh"
 

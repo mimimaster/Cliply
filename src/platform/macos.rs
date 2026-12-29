@@ -561,8 +561,27 @@ fn poll_pasteboard_inner(
                 NSPasteboardTypeHTML,
             )
         };
-        // Check raw UTF-8 byte length BEFORE decoding NSString or copying RTF/HTML so oversized
+        // Check raw byte length BEFORE decoding NSString or copying RTF/HTML so oversized
         // pastes (> max_item_bytes) are rejected immediately without allocating Rust Strings.
+        // Err(None) => Unchanged, Err(Some(reason)) => Rejected(reason).
+        let read_ns_string_checked = || -> Result<String, Option<IngestRejectReason>> {
+            let Some(plain_ns) = pb.stringForType(str_type) else {
+                return Err(None);
+            };
+            // Fast pre-check: UTF-16 code units <= UTF-8 byte length.
+            if (plain_ns.len() as u64) > max_bytes {
+                return Err(Some(IngestRejectReason::TooLarge));
+            }
+            let s = plain_ns.to_string();
+            if s.is_empty() {
+                return Err(None);
+            }
+            if (s.len() as u64) > max_bytes {
+                return Err(Some(IngestRejectReason::TooLarge));
+            }
+            Ok(s)
+        };
+
         let plain = if let Some(raw_str_data) = pb.dataForType(str_type) {
             let len = raw_str_data.len();
             if len == 0 {
@@ -572,26 +591,30 @@ fn poll_pasteboard_inner(
                 return PollOutcome::Rejected(IngestRejectReason::TooLarge);
             }
             let bytes = raw_str_data.to_vec();
-            match String::from_utf8(bytes) {
-                Ok(s) => s,
-                Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+            let looks_utf16_bom =
+                bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]);
+            if !looks_utf16_bom {
+                match String::from_utf8(bytes) {
+                    Ok(s) => s,
+                    Err(_) => match read_ns_string_checked() {
+                        Ok(s) => s,
+                        Err(Some(reason)) => return PollOutcome::Rejected(reason),
+                        Err(None) => return PollOutcome::Unchanged,
+                    },
+                }
+            } else {
+                match read_ns_string_checked() {
+                    Ok(s) => s,
+                    Err(Some(reason)) => return PollOutcome::Rejected(reason),
+                    Err(None) => return PollOutcome::Unchanged,
+                }
             }
         } else {
-            let Some(plain_ns) = pb.stringForType(str_type) else {
-                return PollOutcome::Unchanged;
-            };
-            // Fast pre-check: UTF-16 code units <= UTF-8 byte length.
-            if (plain_ns.len() as u64) > max_bytes {
-                return PollOutcome::Rejected(IngestRejectReason::TooLarge);
+            match read_ns_string_checked() {
+                Ok(s) => s,
+                Err(Some(reason)) => return PollOutcome::Rejected(reason),
+                Err(None) => return PollOutcome::Unchanged,
             }
-            let s = plain_ns.to_string();
-            if s.is_empty() {
-                return PollOutcome::Unchanged;
-            }
-            if (s.len() as u64) > max_bytes {
-                return PollOutcome::Rejected(IngestRejectReason::TooLarge);
-            }
-            s
         };
 
         let mut total_size = plain.len() as u64;
@@ -1001,6 +1024,7 @@ define_class!(
             let ev = match ns_str.to_string().as_str() {
                 "picker" => Some(TrayEvent::OpenPicker),
                 "manager" => Some(TrayEvent::OpenManager),
+                "update" => Some(TrayEvent::OpenUpdate),
                 "pause" => Some(TrayEvent::TogglePause),
                 "ignore-next" => Some(TrayEvent::IgnoreNextCopy),
                 "clear" => Some(TrayEvent::ClearAllUnpinned),
@@ -1050,7 +1074,7 @@ impl MacTray {
         });
         let target: Retained<TrayTarget> = unsafe { msg_send![super(target_alloc), init] };
 
-        let menu = build_menu(mtm, &target, paused, ignore_next);
+        let menu = build_menu(mtm, &target, paused, ignore_next, None);
         *target.ivars().menu.borrow_mut() = Some(menu);
 
         if let Some(button) = item.button(mtm) {
@@ -1072,8 +1096,8 @@ impl MacTray {
         })
     }
 
-    pub fn update_menu(&self, paused: bool, ignore_next: bool) {
-        let menu = build_menu(self.mtm, &self.target, paused, ignore_next);
+    pub fn update_menu(&self, paused: bool, ignore_next: bool, update_version: Option<&str>) {
+        let menu = build_menu(self.mtm, &self.target, paused, ignore_next, update_version);
         *self.target.ivars().menu.borrow_mut() = Some(menu);
     }
 
@@ -1097,6 +1121,7 @@ fn build_menu(
     target: &TrayTarget,
     paused: bool,
     ignore_next: bool,
+    update_version: Option<&str>,
 ) -> Retained<NSMenu> {
     let menu = NSMenu::new(mtm);
     let add_item = |id: &str, title: &str| unsafe {
@@ -1118,6 +1143,10 @@ fn build_menu(
         menu.addItem(&item);
     };
 
+    if let Some(ver) = update_version {
+        add_item("update", &format!("发现新版本 v{ver}…"));
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+    }
     add_item("picker", "打开快选剪贴板");
     add_item("manager", "打开管理面板…");
     menu.addItem(&NSMenuItem::separatorItem(mtm));

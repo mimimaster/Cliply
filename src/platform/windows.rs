@@ -41,8 +41,8 @@ use windows_sys::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, GetCurrentProcessId, GetExitCodeProcess, OpenProcess,
+    QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetSaveFileNameW, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
@@ -99,6 +99,7 @@ const CMD_TOGGLE_PAUSE: usize = 1003;
 const CMD_IGNORE_NEXT: usize = 1004;
 const CMD_CLEAR_UNPINNED: usize = 1005;
 const CMD_QUIT: usize = 1006;
+const CMD_OPEN_UPDATE: usize = 1007;
 
 fn to_wide_null(s: &str) -> Vec<u16> {
     let mut v: Vec<u16> = s.encode_utf16().collect();
@@ -136,6 +137,26 @@ impl Drop for ClipboardGuard {
 pub fn release_memory_pressure() {
     unsafe {
         let _ = K32EmptyWorkingSet(GetCurrentProcess());
+    }
+}
+
+pub fn wait_for_process_exit(pid: u32, max_wait_ms: u64) {
+    const STILL_ACTIVE: u32 = 259;
+    let deadline = std::time::Instant::now() + Duration::from_millis(max_wait_ms);
+    while std::time::Instant::now() < deadline {
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return;
+        }
+        let mut code: u32 = 0;
+        let ok = unsafe { GetExitCodeProcess(handle, &mut code) };
+        unsafe {
+            CloseHandle(handle);
+        }
+        if ok == 0 || code != STILL_ACTIVE {
+            return;
+        }
+        thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -1138,6 +1159,7 @@ struct TrayShared {
     events: Mutex<Vec<TrayEvent>>,
     paused: AtomicBool,
     ignore_next: AtomicBool,
+    update_version: Mutex<Option<String>>,
     waker: Waker,
 }
 
@@ -1154,6 +1176,7 @@ impl WinTray {
             events: Mutex::new(Vec::new()),
             paused: AtomicBool::new(paused),
             ignore_next: AtomicBool::new(ignore_next),
+            update_version: Mutex::new(None),
             waker,
         });
         if let Ok(mut slot) = TRAY_SHARED.lock() {
@@ -1177,11 +1200,14 @@ impl WinTray {
         })
     }
 
-    pub fn update_menu(&self, paused: bool, ignore_next: bool) {
+    pub fn update_menu(&self, paused: bool, ignore_next: bool, update_version: Option<&str>) {
         self.shared.paused.store(paused, Ordering::Release);
         self.shared
             .ignore_next
             .store(ignore_next, Ordering::Release);
+        if let Ok(mut guard) = self.shared.update_version.lock() {
+            *guard = update_version.map(ToOwned::to_owned);
+        }
     }
 
     pub fn drain_events(&self) -> Vec<TrayEvent> {
@@ -1269,7 +1295,7 @@ fn create_minimal_tray_icon() -> HICON {
 }
 
 fn show_tray_context_menu(hwnd: HWND) {
-    let (paused, ignore_next) = TRAY_SHARED
+    let (paused, ignore_next, update_version) = TRAY_SHARED
         .lock()
         .ok()
         .and_then(|s| {
@@ -1277,10 +1303,11 @@ fn show_tray_context_menu(hwnd: HWND) {
                 (
                     st.paused.load(Ordering::Acquire),
                     st.ignore_next.load(Ordering::Acquire),
+                    st.update_version.lock().ok().and_then(|g| g.clone()),
                 )
             })
         })
-        .unwrap_or((false, false));
+        .unwrap_or((false, false, None));
 
     unsafe {
         let menu = CreatePopupMenu();
@@ -1291,6 +1318,10 @@ fn show_tray_context_menu(hwnd: HWND) {
             let w = to_wide_null(text);
             AppendMenuW(menu, MF_STRING, id, w.as_ptr());
         };
+        if let Some(ref ver) = update_version {
+            add(CMD_OPEN_UPDATE, &format!("发现新版本 v{ver}…"));
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        }
         add(CMD_OPEN_PICKER, "打开快选剪贴板");
         add(CMD_OPEN_MANAGER, "打开管理面板…");
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
@@ -1330,6 +1361,7 @@ fn show_tray_context_menu(hwnd: HWND) {
         DestroyMenu(menu);
 
         match cmd {
+            CMD_OPEN_UPDATE => push_tray_event(TrayEvent::OpenUpdate),
             CMD_OPEN_PICKER => push_tray_event(TrayEvent::OpenPicker),
             CMD_OPEN_MANAGER => push_tray_event(TrayEvent::OpenManager),
             CMD_TOGGLE_PAUSE => push_tray_event(TrayEvent::TogglePause),

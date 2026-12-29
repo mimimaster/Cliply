@@ -154,6 +154,107 @@ impl ClearScope {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncProvider {
+    #[default]
+    LocalOnly,
+    GoogleDrive,
+    ICloud,
+}
+
+impl SyncProvider {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::LocalOnly => "仅本地（关闭）",
+            Self::GoogleDrive => "Google Drive",
+            Self::ICloud => "iCloud",
+        }
+    }
+
+    pub fn is_enabled(self) -> bool {
+        !matches!(self, Self::LocalOnly)
+    }
+}
+
+pub const SYNC_MAX_HISTORY_TEXT_COUNT: usize = 200;
+pub const SYNC_MAX_HISTORY_TEXT_BYTES: usize = 128 * 1024;
+pub const SYNC_MAX_IMAGE_COUNT: usize = 50;
+pub const SYNC_MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Lightweight sync configuration embedded inside `AppSettings`.
+/// Never holds tokens, passphrases, keys, device ledgers, or pending queues so cloning
+/// `AppSettings` on the clipboard poller stays virtually zero-cost.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SyncSettings {
+    pub provider: SyncProvider,
+    pub sync_pinned: bool,
+    pub sync_history: bool,
+    pub sync_images: bool,
+    pub password_protected: bool,
+    pub paused: bool,
+    /// Optional legacy/developer override; never displayed as an input box in end-user UI.
+    pub google_client_id: Option<String>,
+}
+
+impl Default for SyncSettings {
+    fn default() -> Self {
+        Self {
+            provider: SyncProvider::LocalOnly,
+            sync_pinned: true,
+            sync_history: true,
+            sync_images: false,
+            password_protected: false,
+            paused: false,
+            google_client_id: None,
+        }
+    }
+}
+
+impl SyncSettings {
+    pub fn has_any_scope(&self) -> bool {
+        self.sync_pinned || self.sync_history || self.sync_images
+    }
+
+    pub fn sanitize(&mut self) {
+        if let Some(ref mut cid) = self.google_client_id {
+            let trimmed = cid.trim().to_string();
+            if trimmed.is_empty() {
+                self.google_client_id = None;
+            } else {
+                *cid = trimmed;
+            }
+        }
+    }
+}
+
+/// Read-only status snapshot rendered in the Data Sync panel.
+#[derive(Debug, Clone, Default)]
+pub struct SyncRuntimeSnapshot {
+    pub provider: SyncProvider,
+    pub connected: bool,
+    pub account_label: Option<String>,
+    pub password_enabled: bool,
+    pub needs_password_unlock: bool,
+    pub syncing: bool,
+    pub authorizing: bool,
+    pub pending_ops: usize,
+    pub synced_pinned_count: usize,
+    pub synced_history_count: usize,
+    pub synced_images_count: usize,
+    pub last_sync_at_ms: Option<i64>,
+    pub last_error: Option<String>,
+}
+
+impl SyncRuntimeSnapshot {
+    pub fn total_synced_count(&self) -> usize {
+        self.synced_pinned_count
+            .saturating_add(self.synced_history_count)
+            .saturating_add(self.synced_images_count)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -178,6 +279,10 @@ pub struct AppSettings {
     pub ignored_bundle_ids: Vec<String>,
     pub ignored_utis: Vec<String>,
     pub paused: bool,
+    pub auto_check_updates: bool,
+    pub skipped_update_version: Option<String>,
+    pub last_update_check_ms: Option<i64>,
+    pub sync: SyncSettings,
 }
 
 impl Default for AppSettings {
@@ -210,6 +315,10 @@ impl Default for AppSettings {
                 .map(|s| (*s).to_string())
                 .collect(),
             paused: false,
+            auto_check_updates: true,
+            skipped_update_version: None,
+            last_update_check_ms: None,
+            sync: SyncSettings::default(),
         }
     }
 }
@@ -252,6 +361,7 @@ impl AppSettings {
         self.ignored_bundle_ids.dedup();
         self.ignored_utis.sort();
         self.ignored_utis.dedup();
+        self.sync.sanitize();
     }
 
     pub fn is_bundle_ignored(&self, bundle_id: &str) -> bool {

@@ -106,12 +106,13 @@ impl LinuxTray {
         let tray = Tray::new(APP_ID, &icon).map_err(|e| format!("初始化 Linux 托盘失败: {e}"))?;
         tray.wake_with(waker);
         tray.set_tooltip("Cliply 剪贴板");
-        tray.set_menu(&build_tray_menu(paused, ignore_next));
+        tray.set_menu(&build_tray_menu(paused, ignore_next, None));
         Ok(Self { tray })
     }
 
-    pub fn update_menu(&self, paused: bool, ignore_next: bool) {
-        self.tray.set_menu(&build_tray_menu(paused, ignore_next));
+    pub fn update_menu(&self, paused: bool, ignore_next: bool, update_version: Option<&str>) {
+        self.tray
+            .set_menu(&build_tray_menu(paused, ignore_next, update_version));
     }
 
     pub fn drain_events(&self) -> Vec<TrayEvent> {
@@ -122,6 +123,7 @@ impl LinuxTray {
                 CpuiTrayEvent::Menu(id) => match id.as_str() {
                     "picker" => Some(TrayEvent::OpenPicker),
                     "manager" => Some(TrayEvent::OpenManager),
+                    "update" => Some(TrayEvent::OpenUpdate),
                     "toggle_pause" => Some(TrayEvent::TogglePause),
                     "ignore_next" => Some(TrayEvent::IgnoreNextCopy),
                     "clear_unpinned" => Some(TrayEvent::ClearAllUnpinned),
@@ -134,9 +136,14 @@ impl LinuxTray {
     }
 }
 
-fn build_tray_menu(paused: bool, ignore_next: bool) -> TrayMenu {
-    TrayMenu::new()
-        .item(TrayItem::new("picker", "打开快选剪贴板"))
+fn build_tray_menu(paused: bool, ignore_next: bool, update_version: Option<&str>) -> TrayMenu {
+    let mut menu = TrayMenu::new();
+    if let Some(ver) = update_version {
+        menu = menu
+            .item(TrayItem::new("update", format!("发现新版本 v{ver}…")))
+            .separator();
+    }
+    menu.item(TrayItem::new("picker", "打开快选剪贴板"))
         .item(TrayItem::new("manager", "打开管理面板…"))
         .separator()
         .item(TrayItem::new(
@@ -268,15 +275,25 @@ impl ClipAtoms {
 
 #[derive(Default)]
 struct OwnedClipboard {
-    entries: HashMap<Atom, Vec<u8>>,
+    entries: HashMap<Atom, Arc<[u8]>>,
     timestamp: u32,
 }
 
 struct IncrTransfer {
     property: Atom,
     target: Atom,
-    data: Vec<u8>,
+    data: Arc<[u8]>,
     offset: usize,
+    started_at: Instant,
+}
+
+const INCR_TRANSFER_TTL: Duration = Duration::from_secs(10);
+
+#[derive(Default)]
+struct ClaimStatus {
+    seq: u64,
+    ok: bool,
+    change_count: i64,
 }
 
 struct X11ClipboardEngine {
@@ -285,7 +302,7 @@ struct X11ClipboardEngine {
     wakeup_atom: Atom,
     owned: Mutex<Option<OwnedClipboard>>,
     claim_requested: AtomicU64,
-    claim_done: (Mutex<u64>, Condvar),
+    claim_done: (Mutex<ClaimStatus>, Condvar),
 }
 
 static X11_ENGINE: OnceLock<Option<Arc<X11ClipboardEngine>>> = OnceLock::new();
@@ -336,7 +353,7 @@ fn start_x11_engine() -> Option<Arc<X11ClipboardEngine>> {
         wakeup_atom: atoms.wakeup,
         owned: Mutex::new(None),
         claim_requested: AtomicU64::new(0),
-        claim_done: (Mutex::new(0), Condvar::new()),
+        claim_done: (Mutex::new(ClaimStatus::default()), Condvar::new()),
     });
 
     let thread_engine = Arc::clone(&engine);
@@ -362,22 +379,34 @@ fn run_x11_owner_loop(conn: RustConnection, atoms: ClipAtoms, engine: Arc<X11Cli
             }
             Event::ClientMessage(msg) => {
                 if msg.window == engine.owner_window && msg.type_ == engine.wakeup_atom {
-                    let _ = conn.set_selection_owner(
-                        engine.owner_window,
-                        atoms.clipboard,
-                        CURRENT_TIME,
-                    );
-                    // Roundtrip guarantees X server has committed ownership before waking caller.
-                    let _ = conn
-                        .get_selection_owner(atoms.clipboard)
-                        .ok()
-                        .and_then(|c| c.reply().ok());
-                    engine.change_count.fetch_add(1, Ordering::AcqRel);
-                    let req_seq = engine.claim_requested.load(Ordering::Acquire);
+                    let words = msg.data.as_data32();
+                    let msg_seq = u64::from(words[0]) | (u64::from(words[1]) << 32);
+                    let req_seq = if msg_seq > 0 {
+                        msg_seq
+                    } else {
+                        engine.claim_requested.load(Ordering::Acquire)
+                    };
+                    let set_ok = conn
+                        .set_selection_owner(engine.owner_window, atoms.clipboard, CURRENT_TIME)
+                        .is_ok();
+                    // Roundtrip guarantees X server has committed ownership and confirms we own CLIPBOARD.
+                    let owner_confirmed = set_ok
+                        && conn
+                            .get_selection_owner(atoms.clipboard)
+                            .ok()
+                            .and_then(|c| c.reply().ok())
+                            .is_some_and(|r| r.owner == engine.owner_window);
+                    let next_count = if owner_confirmed {
+                        engine.change_count.fetch_add(1, Ordering::AcqRel) + 1
+                    } else {
+                        engine.change_count.load(Ordering::Acquire)
+                    };
                     let (lock, cvar) = &engine.claim_done;
-                    if let Ok(mut done) = lock.lock() {
-                        if *done < req_seq {
-                            *done = req_seq;
+                    if let Ok(mut status) = lock.lock() {
+                        if status.seq < req_seq {
+                            status.seq = req_seq;
+                            status.ok = owner_confirmed;
+                            status.change_count = next_count;
                         }
                         cvar.notify_all();
                     }
@@ -469,13 +498,20 @@ fn run_x11_owner_loop(conn: RustConnection, atoms: ClipAtoms, engine: Arc<X11Cli
                                     )
                                     .is_ok()
                                 {
+                                    // Prune stale INCR transfers from crashed/abandoned requestors.
+                                    let now = Instant::now();
+                                    incr_transfers.retain(|_, t| {
+                                        now.saturating_duration_since(t.started_at)
+                                            < INCR_TRANSFER_TTL
+                                    });
                                     incr_transfers.insert(
                                         (req.requestor, prop),
                                         IncrTransfer {
                                             property: prop,
                                             target: req.target,
-                                            data: data.clone(),
+                                            data: Arc::clone(data),
                                             offset: 0,
+                                            started_at: now,
                                         },
                                     );
                                     reply_prop = prop;
@@ -534,15 +570,17 @@ fn run_x11_owner_loop(conn: RustConnection, atoms: ClipAtoms, engine: Arc<X11Cli
     }
 }
 
-fn wake_x11_owner(engine: &X11ClipboardEngine) -> Result<(), String> {
+fn wake_x11_owner(engine: &X11ClipboardEngine, target_seq: u64) -> Result<(), String> {
     let (conn, _) = RustConnection::connect(None).map_err(|e| format!("连接 X11 失败: {e}"))?;
+    let low = (target_seq & 0xffff_ffff) as u32;
+    let high = (target_seq >> 32) as u32;
     let msg = ClientMessageEvent {
         response_type: CLIENT_MESSAGE_EVENT,
         format: 32,
         sequence: 0,
         window: engine.owner_window,
         type_: engine.wakeup_atom,
-        data: ClientMessageData::from([0u32; 5]),
+        data: ClientMessageData::from([low, high, 0, 0, 0]),
     };
     conn.send_event(false, engine.owner_window, EventMask::NO_EVENT, msg)
         .map_err(|e| format!("唤醒 X11 剪贴板守护线程失败: {e}"))?;
@@ -572,25 +610,36 @@ fn wl_state() -> &'static Arc<WaylandWatchState> {
             .name("cliply-wl-watch".to_string())
             .stack_size(128 * 1024)
             .spawn(move || {
-                let mut child = match Command::new("wl-paste")
-                    .args(["--watch", "printf", "1\\n"])
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .spawn()
-                {
-                    Ok(c) => c,
-                    Err(_) => return,
-                };
-                if let Some(stdout) = child.stdout.take() {
-                    let reader = BufReader::new(stdout);
-                    for line in reader.lines() {
-                        if line.is_err() {
-                            break;
+                let mut backoff_ms = 500u64;
+                loop {
+                    let started_at = Instant::now();
+                    let mut child = match Command::new("wl-paste")
+                        .args(["--watch", "printf", "1\\n"])
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::null())
+                        .spawn()
+                    {
+                        Ok(c) => c,
+                        Err(_) => return,
+                    };
+                    if let Some(stdout) = child.stdout.take() {
+                        let reader = BufReader::new(stdout);
+                        for line in reader.lines() {
+                            if line.is_err() {
+                                break;
+                            }
+                            bg.change_count.fetch_add(1, Ordering::AcqRel);
                         }
-                        bg.change_count.fetch_add(1, Ordering::AcqRel);
                     }
+                    let _ = child.wait();
+                    // Reset backoff if watcher stayed alive cleanly for >10s; otherwise back off up to 5s.
+                    if started_at.elapsed() >= Duration::from_secs(10) {
+                        backoff_ms = 500;
+                    } else {
+                        backoff_ms = (backoff_ms * 2).min(5000);
+                    }
+                    thread::sleep(Duration::from_millis(backoff_ms));
                 }
-                let _ = child.wait();
             });
         state
     })
@@ -1012,9 +1061,9 @@ fn poll_wayland_clipboard(
     policy_epoch: u64,
     ignore_next_once: &mut bool,
 ) -> PollOutcome {
-    let types_out = match Command::new("wl-paste").arg("--list-types").output() {
-        Ok(o) if o.status.success() => o.stdout,
-        _ => return PollOutcome::Unchanged,
+    let types_out = match run_wl_paste_args_bounded(&["--list-types"], 64 * 1024) {
+        Ok(o) => o,
+        Err(_) => return PollOutcome::Unchanged,
     };
     let types_str = String::from_utf8_lossy(&types_out);
     let types: Vec<&str> = types_str
@@ -1148,29 +1197,61 @@ fn poll_wayland_clipboard(
 }
 
 fn run_wl_paste_bounded(mime: &str, max_bytes: usize) -> Result<Vec<u8>, FetchErr> {
+    run_wl_paste_args_bounded(&["--no-newline", "--type", mime], max_bytes)
+}
+
+fn run_wl_paste_args_bounded(args: &[&str], max_bytes: usize) -> Result<Vec<u8>, FetchErr> {
     let mut child = Command::new("wl-paste")
-        .args(["--no-newline", "--type", mime])
+        .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| FetchErr::Other)?;
-    let mut out = Vec::new();
-    if let Some(stdout) = child.stdout.take() {
-        let mut limited = stdout.take((max_bytes as u64).saturating_add(1));
-        if limited.read_to_end(&mut out).is_err() {
+    let stdout = child.stdout.take().ok_or(FetchErr::Other)?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let read_limit = (max_bytes as u64).saturating_add(1);
+    let _ = thread::Builder::new()
+        .name("cliply-wl-read".to_string())
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            let mut out = Vec::new();
+            let res = stdout.take(read_limit).read_to_end(&mut out).map(|_| out);
+            let _ = tx.send(res);
+        });
+
+    let out = match rx.recv_timeout(CLIPBOARD_IO_TIMEOUT) {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) | Err(_) => {
             let _ = child.kill();
             let _ = child.wait();
             return Err(FetchErr::Other);
         }
-    }
-    let status = child.wait().map_err(|_| FetchErr::Other)?;
+    };
     if out.len() > max_bytes {
+        let _ = child.kill();
+        let _ = child.wait();
         return Err(FetchErr::TooLarge);
     }
-    if !status.success() {
-        return Err(FetchErr::Other);
+    let deadline = Instant::now() + CLIPBOARD_IO_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return Err(FetchErr::Other);
+                }
+                return Ok(out);
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(FetchErr::Other);
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => return Err(FetchErr::Other),
+        }
     }
-    Ok(out)
 }
 
 fn is_wayland_self_write(bytes: &[u8]) -> bool {
@@ -1197,8 +1278,8 @@ fn write_x11_clipboard(detail: &ItemDetail, plain_only: bool) -> Result<i64, Str
     let (conn, _) = RustConnection::connect(None).map_err(|e| format!("连接 X11 失败: {e}"))?;
     let atoms = ClipAtoms::intern(&conn)?;
 
-    let mut entries: HashMap<Atom, Vec<u8>> = HashMap::new();
-    entries.insert(atoms.self_write, b"1".to_vec());
+    let mut entries: HashMap<Atom, Arc<[u8]>> = HashMap::new();
+    entries.insert(atoms.self_write, Arc::from(&b"1"[..]));
 
     match detail.summary.kind {
         ItemKind::Text | ItemKind::Link => {
@@ -1206,17 +1287,17 @@ fn write_x11_clipboard(detail: &ItemDetail, plain_only: bool) -> Result<i64, Str
                 .text
                 .as_deref()
                 .ok_or_else(|| "文本内容为空".to_string())?;
-            let bytes = text.as_bytes().to_vec();
-            entries.insert(atoms.utf8_string, bytes.clone());
-            entries.insert(atoms.text_plain_utf8, bytes.clone());
-            entries.insert(atoms.text_plain, bytes.clone());
+            let bytes: Arc<[u8]> = Arc::from(text.as_bytes());
+            entries.insert(atoms.utf8_string, Arc::clone(&bytes));
+            entries.insert(atoms.text_plain_utf8, Arc::clone(&bytes));
+            entries.insert(atoms.text_plain, Arc::clone(&bytes));
             entries.insert(atoms.string, bytes);
             if !plain_only {
                 if let Some(ref rtf) = detail.rtf_bytes {
-                    entries.insert(atoms.text_rtf, rtf.clone());
+                    entries.insert(atoms.text_rtf, Arc::from(rtf.as_slice()));
                 }
                 if let Some(ref html) = detail.html_bytes {
-                    entries.insert(atoms.text_html, html.clone());
+                    entries.insert(atoms.text_html, Arc::from(html.as_slice()));
                 }
             }
         }
@@ -1226,22 +1307,23 @@ fn write_x11_clipboard(detail: &ItemDetail, plain_only: bool) -> Result<i64, Str
                 .as_deref()
                 .ok_or_else(|| "图片文件缺失".to_string())?;
             let png = fs::read(path).map_err(|e| format!("读取图片原图失败: {e}"))?;
-            entries.insert(atoms.image_png, png);
+            entries.insert(atoms.image_png, Arc::from(png));
         }
         ItemKind::File => {
             if detail.file_paths.is_empty() {
                 return Err("文件路径列表为空".to_string());
             }
             if plain_only {
-                let text = detail.file_paths.join("\n").into_bytes();
-                entries.insert(atoms.utf8_string, text.clone());
-                entries.insert(atoms.text_plain_utf8, text.clone());
+                let text: Arc<[u8]> = Arc::from(detail.file_paths.join("\n").into_bytes());
+                entries.insert(atoms.utf8_string, Arc::clone(&text));
+                entries.insert(atoms.text_plain_utf8, Arc::clone(&text));
                 entries.insert(atoms.text_plain, text);
             } else {
-                let uri_list = encode_uri_list(&detail.file_paths).into_bytes();
-                let plain = detail.file_paths.join("\n").into_bytes();
+                let uri_list: Arc<[u8]> =
+                    Arc::from(encode_uri_list(&detail.file_paths).into_bytes());
+                let plain: Arc<[u8]> = Arc::from(detail.file_paths.join("\n").into_bytes());
                 entries.insert(atoms.uri_list, uri_list);
-                entries.insert(atoms.utf8_string, plain.clone());
+                entries.insert(atoms.utf8_string, Arc::clone(&plain));
                 entries.insert(atoms.text_plain_utf8, plain);
             }
         }
@@ -1259,12 +1341,18 @@ fn write_x11_clipboard(detail: &ItemDetail, plain_only: bool) -> Result<i64, Str
     }
 
     let target_seq = engine.claim_requested.fetch_add(1, Ordering::AcqRel) + 1;
-    wake_x11_owner(engine)?;
+    wake_x11_owner(engine, target_seq)?;
     let (lock, cvar) = &engine.claim_done;
-    if let Ok(guard) = lock.lock() {
-        let _ = cvar.wait_timeout_while(guard, CLIPBOARD_IO_TIMEOUT, |done| *done < target_seq);
+    let guard = lock
+        .lock()
+        .map_err(|_| "等待 X11 剪贴板写入确认失败".to_string())?;
+    let (status, timeout) = cvar
+        .wait_timeout_while(guard, CLIPBOARD_IO_TIMEOUT, |s| s.seq < target_seq)
+        .map_err(|_| "等待 X11 剪贴板写入确认锁异常".to_string())?;
+    if timeout.timed_out() || status.seq < target_seq || !status.ok {
+        return Err("X11 剪贴板写入未获确认，已取消粘贴".to_string());
     }
-    Ok(engine.change_count.load(Ordering::Acquire))
+    Ok(status.change_count)
 }
 
 fn write_wayland_clipboard(detail: &ItemDetail, plain_only: bool) -> Result<i64, String> {
@@ -1314,13 +1402,42 @@ fn write_wayland_clipboard(detail: &ItemDetail, plain_only: bool) -> Result<i64,
         .spawn()
         .map_err(|e| format!("启动 wl-copy 失败: {e}"))?;
     if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(&payload)
-            .map_err(|e| format!("写入 wl-copy 失败: {e}"))?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = thread::Builder::new()
+            .name("cliply-wl-write".to_string())
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let _ = tx.send(stdin.write_all(&payload));
+            });
+        match rx.recv_timeout(CLIPBOARD_IO_TIMEOUT) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("写入 wl-copy 失败: {e}"));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("写入 wl-copy 超时".to_string());
+            }
+        }
     }
-    let status = child
-        .wait()
-        .map_err(|e| format!("等待 wl-copy 完成失败: {e}"))?;
+    let deadline = Instant::now() + CLIPBOARD_IO_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("等待 wl-copy 完成超时".to_string());
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => return Err(format!("等待 wl-copy 完成失败: {e}")),
+        }
+    };
     if !status.success() {
         return Err("wl-copy 写入剪贴板失败".to_string());
     }

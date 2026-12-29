@@ -5,8 +5,32 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 LOCAL_ONLY=0
-if [[ "${1:-}" == "--local" ]]; then
-  LOCAL_ONLY=1
+TARGET=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --local)
+      LOCAL_ONLY=1
+      shift
+      ;;
+    --target)
+      TARGET="${2:-}"
+      if [[ -z "$TARGET" ]]; then
+        echo "Error: --target requires a Rust target triple" >&2
+        exit 1
+      fi
+      shift 2
+      ;;
+    *)
+      echo "Error: unknown argument: $1" >&2
+      exit 1
+      ;;
+  esac
+done
+
+VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$ROOT/Cargo.toml" | head -n 1)"
+if [[ -z "$VERSION" ]]; then
+  echo "Error: failed to read package version from Cargo.toml" >&2
+  exit 1
 fi
 
 if [[ ! -f "$ROOT/assets/icon.icns" ]]; then
@@ -79,9 +103,13 @@ PY
 fi
 
 # Always invoke cargo build so Cargo's incremental check guarantees fresh sources are packaged.
-cargo build --release --locked
-
-BIN="$ROOT/target/release/cliply"
+if [[ -n "$TARGET" ]]; then
+  cargo build --release --locked --target "$TARGET"
+  BIN="$ROOT/target/$TARGET/release/cliply"
+else
+  cargo build --release --locked
+  BIN="$ROOT/target/release/cliply"
+fi
 DIST="$ROOT/dist"
 APP="$DIST/Cliply.app"
 DMG="$DIST/Cliply.dmg"
@@ -92,7 +120,7 @@ cp "$BIN" "$APP/Contents/MacOS/cliply"
 cp "$ROOT/assets/icon.icns" "$APP/Contents/Resources/icon.icns"
 
 # STRICTLY NO NSScreenCaptureUsageDescription — Cliply requests zero screen recording access.
-cat > "$APP/Contents/Info.plist" <<'PLIST'
+cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -114,9 +142,9 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.1.3</string>
+  <string>${VERSION}</string>
   <key>CFBundleVersion</key>
-  <string>0.1.3</string>
+  <string>${VERSION}</string>
   <key>LSMinimumSystemVersion</key>
   <string>14.0</string>
   <key>LSUIElement</key>

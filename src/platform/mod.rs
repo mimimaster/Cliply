@@ -1,3 +1,4 @@
+pub mod instance;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
@@ -18,6 +19,7 @@ use cpui::Waker;
 pub enum TrayEvent {
     OpenPicker,
     OpenManager,
+    OpenUpdate,
     TogglePause,
     IgnoreNextCopy,
     ClearAllUnpinned,
@@ -48,7 +50,7 @@ impl PlatformTray {
     pub fn install(_waker: Waker, _paused: bool, _ignore_next: bool) -> Result<Self, String> {
         Err("tray is supported on macOS, Windows and Linux".to_string())
     }
-    pub fn update_menu(&self, _paused: bool, _ignore_next: bool) {}
+    pub fn update_menu(&self, _paused: bool, _ignore_next: bool, _update_version: Option<&str>) {}
     pub fn drain_events(&self) -> Vec<TrayEvent> {
         Vec::new()
     }
@@ -552,5 +554,70 @@ pub fn frontmost_app_bundle_id() -> Option<String> {
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         None
+    }
+}
+
+/// Waits briefly for a previous Cliply instance (`pid`) to finish exiting during a font-change
+/// hot-relaunch so global shortcuts and tray icons never race between old and new processes.
+pub fn wait_for_process_exit(pid: u32, max_wait_ms: u64) {
+    if pid == 0 || pid == std::process::id() {
+        return;
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(max_wait_ms.min(5000));
+        while std::time::Instant::now() < deadline {
+            let alive = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0
+                || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+            if !alive {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::wait_for_process_exit(pid, max_wait_ms.min(5000));
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        std::thread::sleep(std::time::Duration::from_millis(max_wait_ms.min(150)));
+    }
+}
+
+/// Opens an external HTTPS or localhost OAuth URL in the user's default browser.
+pub fn open_url(url: &str) -> Result<(), String> {
+    if !(url.starts_with("https://") || url.starts_with("http://127.0.0.1:")) {
+        return Err("拒绝打开非安全的授权链接".to_string());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(url)
+            .spawn()
+            .map_err(|e| format!("无法打开默认浏览器: {e}"))?;
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .map_err(|e| format!("无法打开默认浏览器: {e}"))?;
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
+            .spawn()
+            .map_err(|e| format!("无法打开默认浏览器: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let _ = url;
+        Err("当前平台不支持打开浏览器".to_string())
     }
 }

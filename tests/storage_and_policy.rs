@@ -929,13 +929,23 @@ fn custom_font_import_list_delete_and_validation() {
     let tmp = TempDir::new("custom-fonts");
     let store = ClipboardStore::open(tmp.path()).unwrap();
 
-    // Create a minimal valid TrueType header file and an invalid file outside fonts/.
+    // Create a minimal structurally valid TrueType header (numTables = 1, 16-byte directory)
+    // and an invalid file outside fonts/.
     let src_dir = tmp.path().join("src");
     fs::create_dir_all(&src_dir).unwrap();
     let valid_ttf = src_dir.join("MySans.ttf");
-    let mut ttf_bytes = vec![0x00, 0x01, 0x00, 0x00];
+    let mut ttf_bytes = vec![
+        0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00,
+    ];
     ttf_bytes.extend_from_slice(&[0u8; 64]);
     fs::write(&valid_ttf, &ttf_bytes).unwrap();
+
+    // Truncated SFNT claiming numTables=0 must be rejected.
+    let bad_zero_tables = src_dir.join("zero_tables.ttf");
+    let mut zero_bytes = vec![0x00, 0x01, 0x00, 0x00];
+    zero_bytes.extend_from_slice(&[0u8; 64]);
+    fs::write(&bad_zero_tables, &zero_bytes).unwrap();
+    assert!(store.import_custom_font(&bad_zero_tables).is_err());
 
     let bad_ext = src_dir.join("notes.txt");
     fs::write(&bad_ext, &ttf_bytes).unwrap();
@@ -1065,4 +1075,217 @@ fn startup_enforces_max_items_and_supports_100k_cap() {
     assert_eq!(newest.len(), 1);
     let oldest = query_all(&reopened, "item-000", FilterKind::All);
     assert!(oldest.is_empty());
+}
+
+#[test]
+fn large_cjk_text_preview_appends_truncation_notice_once_and_keyset_evicts_multi_batch() {
+    let tmp = TempDir::new("cjk-preview-and-keyset");
+    let store = ClipboardStore::open(tmp.path()).unwrap();
+    store
+        .update_settings(AppSettings {
+            max_items: 1_000,
+            max_disk_mb: 128,
+            ..Default::default()
+        })
+        .unwrap();
+    let epoch = store.policy_epoch();
+
+    // 1. 100,000 CJK chars (~300 KiB UTF-8) -> externalized to text_blob, inline prefix is 65,536 CJK chars (~196 KiB > 64 KiB preview limit).
+    let cjk_big = "剪贴板测试中文".repeat(15_000);
+    assert!(cjk_big.len() > 256 * 1024);
+    let big_id = match store
+        .ingest(text_snapshot(&cjk_big, None, None, 50_000, epoch), epoch)
+        .unwrap()
+    {
+        IngestOutcome::Inserted { id, .. } => id,
+        other => panic!("expected Inserted, got {other:?}"),
+    };
+    let preview = store.detail_preview(big_id).unwrap().unwrap().text.unwrap();
+    assert_eq!(
+        preview.matches("预览已截断").count(),
+        1,
+        "preview must append truncation marker exactly once"
+    );
+    assert!(preview.len() < 70 * 1024);
+    assert_eq!(
+        store.detail(big_id).unwrap().unwrap().text.unwrap(),
+        cjk_big
+    );
+
+    // 2. Multi-batch keyset cursor eviction (> 512 batch size, including equal-timestamp tie-breaking).
+    assert!(store.delete(big_id).unwrap());
+    for i in 0..650i64 {
+        // Deliberately share timestamps in groups of 10 to exercise `(last_used_at_ms, id)` tie-break.
+        let ts = 1_000_000 + (i / 10) * 100;
+        let _ = store
+            .ingest(
+                text_snapshot(&format!("batch-{i:04}"), None, None, ts, epoch),
+                epoch,
+            )
+            .unwrap();
+    }
+    assert_eq!(store.stats().unwrap().total_items, 650);
+
+    // Tightening cap to 50 and ingesting 1 new item must evict exactly 601 oldest rows across 2 keyset batches.
+    store
+        .update_settings(AppSettings {
+            max_items: 50,
+            max_disk_mb: 128,
+            ..Default::default()
+        })
+        .unwrap();
+    let epoch2 = store.policy_epoch();
+    let res = store
+        .ingest(
+            text_snapshot("batch-newest", None, None, 2_000_000, epoch2),
+            epoch2,
+        )
+        .unwrap();
+    assert!(matches!(res, IngestOutcome::Inserted { evicted: 601, .. }));
+    assert_eq!(store.stats().unwrap().total_items, 50);
+    assert!(query_all(&store, "batch-0000", FilterKind::All).is_empty());
+    assert!(query_all(&store, "batch-0600", FilterKind::All).is_empty());
+    assert_eq!(query_all(&store, "batch-0601", FilterKind::All).len(), 1);
+    assert_eq!(query_all(&store, "batch-newest", FilterKind::All).len(), 1);
+}
+
+#[test]
+fn legacy_v012_db_migrates_atomically_heals_empty_fts_and_keeps_storage_meta_exact() {
+    let tmp = TempDir::new("legacy-v012-migration");
+    let db_path = tmp.path().join("cliply.db");
+
+    // 1. Construct a genuine v0.1.2-style schema: content='items' FTS5, no text_blob, no storage_meta.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL,
+                content_hash TEXT NOT NULL UNIQUE,
+                title TEXT NOT NULL,
+                subtitle TEXT NOT NULL,
+                plain_text TEXT,
+                rtf_blob TEXT,
+                html_blob TEXT,
+                image_blob TEXT,
+                thumb_blob TEXT,
+                file_paths_json TEXT,
+                source_name TEXT,
+                source_bundle_id TEXT,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                byte_size INTEGER NOT NULL,
+                width INTEGER,
+                height INTEGER,
+                file_count INTEGER NOT NULL DEFAULT 0,
+                has_rich_format INTEGER NOT NULL DEFAULT 0,
+                created_at_ms INTEGER NOT NULL,
+                last_used_at_ms INTEGER NOT NULL
+            );
+            CREATE VIRTUAL TABLE items_fts USING fts5(
+                title, subtitle, plain_text, file_paths_json, source_name,
+                content='items', content_rowid='id', tokenize='trigram'
+            );
+            CREATE TRIGGER items_ai AFTER INSERT ON items BEGIN
+                INSERT INTO items_fts(rowid, title, subtitle, plain_text, file_paths_json, source_name)
+                VALUES (new.id, new.title, new.subtitle, COALESCE(new.plain_text,''), COALESCE(new.file_paths_json,''), COALESCE(new.source_name,''));
+            END;
+            INSERT INTO items (
+                kind, content_hash, title, subtitle, plain_text, pinned, byte_size, created_at_ms, last_used_at_ms
+            ) VALUES (
+                'text', 'legacyhash001', 'Legacy Needle Item', '1 行', 'Legacy Needle Item body_v012', 1, 28, 1000, 1000
+            ), (
+                'text', 'legacyhash002', 'Second Old Item', '1 行', 'Second Old Item searchable_token', 0, 32, 2000, 2000
+            );",
+        )
+        .unwrap();
+    }
+
+    // 2. Open with current ClipboardStore: migrates FTS5 to standalone bounded table & populates storage_meta.
+    {
+        let store = ClipboardStore::open(tmp.path()).unwrap();
+        assert_eq!(query_all(&store, "body_v012", FilterKind::All).len(), 1);
+        assert_eq!(
+            query_all(&store, "searchable_token", FilterKind::All).len(),
+            1
+        );
+        let stats = store.stats().unwrap();
+        assert_eq!(stats.total_items, 2);
+        assert_eq!(stats.pinned_items, 1);
+    }
+
+    // 3. Simulate an interrupted previous migration that left the new FTS5 schema empty.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute("DELETE FROM items_fts", []).unwrap();
+        let fts_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM items_fts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fts_count, 0);
+    }
+
+    // 4. Reopening must detect and self-heal the empty FTS5 table automatically.
+    {
+        let store = ClipboardStore::open(tmp.path()).unwrap();
+        assert_eq!(query_all(&store, "body_v012", FilterKind::All).len(), 1);
+        assert_eq!(
+            query_all(&store, "searchable_token", FilterKind::All).len(),
+            1
+        );
+    }
+
+    // 4b. Simulate partial FTS5 row loss (only 1 of 2 rows missing from items_fts).
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute("DELETE FROM items_fts WHERE rowid = 1", [])
+            .unwrap();
+        let fts_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM items_fts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fts_count, 1);
+    }
+
+    // Reopening must detect the row-count mismatch and self-heal the missing row too.
+    {
+        let store = ClipboardStore::open(tmp.path()).unwrap();
+        assert_eq!(query_all(&store, "body_v012", FilterKind::All).len(), 1);
+        assert_eq!(
+            query_all(&store, "searchable_token", FilterKind::All).len(),
+            1
+        );
+
+        // 5. Mutate via ingest / pin / delete / clear and verify storage_meta matches raw SUM/COUNT.
+        let epoch = store.policy_epoch();
+        let id3 = match store
+            .ingest(text_snapshot("live-item-3", None, None, 3000, epoch), epoch)
+            .unwrap()
+        {
+            IngestOutcome::Inserted { id, .. } => id,
+            other => panic!("unexpected {other:?}"),
+        };
+        let _ = store.toggle_pin(id3).unwrap();
+        let _ = store.toggle_pin(id3).unwrap();
+        assert!(store.delete(id3).unwrap());
+    }
+
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let meta: (i64, i64, i64, i64) = conn
+        .query_row(
+            "SELECT unpinned_count, pinned_count, total_blob_bytes, total_thumb_bytes FROM storage_meta WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    let truth: (i64, i64, i64, i64) = conn
+        .query_row(
+            "SELECT
+                COALESCE(SUM(CASE WHEN pinned = 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN pinned != 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(blob_disk_bytes), 0),
+                COALESCE(SUM(thumb_disk_bytes), 0)
+             FROM items",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(meta, truth);
 }

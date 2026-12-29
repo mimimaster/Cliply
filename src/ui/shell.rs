@@ -11,17 +11,22 @@ use cpui::{App, AppControl, Bitmap, FontSet, FontSpec, Options, Shortcut, Ui, Wa
 use cpui_desktop::{Event as HotkeyEvent, GlobalShortcuts};
 
 use crate::contracts::{
-    AppSettings, ClearScope, IngestOutcome, IngestRejectReason, ItemDetail, PanelStyle,
+    now_ms, AppSettings, ClearScope, IngestOutcome, IngestRejectReason, ItemDetail, PanelStyle,
     PasteTarget, QueryRequest, TrayClickAction, APP_ID, PREVIEW_MAX_PX, THUMB_MAX_PX,
 };
 use crate::media::{decode_png_to_bitmap_bounded, BoundedBitmapCache};
+use crate::platform::instance::{
+    acquire_single_instance, AcquireOutcome, InstanceCommand, SingleInstanceGuard,
+};
 use crate::platform::{self, PlatformTray, PollOutcome, TrayEvent};
 use crate::storage::ClipboardStore;
+use crate::sync::engine::{SyncController, SyncControllerEvent, SyncNotice, SyncNoticeTone};
 use crate::ui::manager::{ManagerAction, ManagerState, ManagerTab, MANAGER_HEIGHT, MANAGER_WIDTH};
 use crate::ui::picker::{
     PickerAction, PickerState, PickerViewContext, PICKER_HEIGHT, PICKER_WIDTH,
 };
 use crate::ui::theme::themes_for_appearance;
+use crate::update::{self, UpdateCheckState, UpdateInfo, CURRENT_VERSION};
 
 const PICKER_PAGE_SIZE: usize = 200;
 const MANAGER_PAGE_SIZE: usize = 200;
@@ -42,7 +47,7 @@ enum HotkeyKind {
 }
 
 enum BgEvent {
-    RevisionChanged,
+    RevisionChanged(Option<i64>),
     QuotaWarning(String),
     ThumbFinished {
         generation: u64,
@@ -57,6 +62,20 @@ enum BgEvent {
         for_manager: bool,
     },
     MenuDirty,
+    RemoteCommand(InstanceCommand),
+    Sync(SyncControllerEvent),
+    UpdateChecked {
+        manual: bool,
+        checked_at_ms: i64,
+        result: Result<Option<UpdateInfo>, String>,
+    },
+}
+
+struct SettingsApplyOutcome {
+    saved: bool,
+    style_changed: bool,
+    theme_changed: bool,
+    font_changed: bool,
 }
 
 struct PreviewJob {
@@ -290,10 +309,16 @@ pub struct CliplyApp {
     rx: Receiver<BgEvent>,
     waker: Option<Waker>,
     initialized: bool,
+    instance_guard: Option<SingleInstanceGuard>,
+    /// Strictly lazy: stays `None` (zero allocations, zero secret-store hashing, zero threads)
+    /// while `settings.sync.provider == SyncProvider::LocalOnly`.
+    sync: Option<SyncController>,
+    update_state: UpdateCheckState,
+    update_checking: bool,
 }
 
 impl CliplyApp {
-    pub fn new(store: ClipboardStore) -> Self {
+    pub fn new(store: ClipboardStore, instance_guard: Option<SingleInstanceGuard>) -> Self {
         let initial_settings = store.settings();
         let (tx, rx) = mpsc::channel();
         Self {
@@ -326,7 +351,105 @@ impl CliplyApp {
             rx,
             waker: None,
             initialized: false,
+            instance_guard,
+            sync: None,
+            update_state: UpdateCheckState::Idle,
+            update_checking: false,
         }
+    }
+
+    fn visible_update_version(&self) -> Option<&str> {
+        let skipped = self.store.settings().skipped_update_version;
+        match &self.update_state {
+            UpdateCheckState::Available(info)
+                if skipped.as_deref() != Some(info.version.as_str()) =>
+            {
+                Some(info.version.as_str())
+            }
+            _ => None,
+        }
+    }
+
+    fn refresh_tray_menu(&self) {
+        if let Some(tray) = self.tray.as_ref() {
+            tray.update_menu(
+                self.store.settings().paused,
+                self.ignore_next_once.load(Ordering::Acquire),
+                self.visible_update_version(),
+            );
+        }
+    }
+
+    fn trigger_update_check(&mut self, manual: bool, delay: Duration) {
+        if self.update_checking {
+            return;
+        }
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        self.update_checking = true;
+        if manual {
+            self.update_state = UpdateCheckState::Checking;
+            if let Some(m) = self.manager.as_mut() {
+                m.update_state = UpdateCheckState::Checking;
+            }
+        }
+        let tx = self.tx.clone();
+        let running = Arc::clone(&self.running);
+        let api_url = update::resolve_release_api_url();
+        let _ = thread::Builder::new()
+            .name("cliply-update".to_string())
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                if !delay.is_zero() {
+                    let deadline = Instant::now() + delay;
+                    while Instant::now() < deadline {
+                        if !running.load(Ordering::Acquire) {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(250));
+                    }
+                }
+                if !running.load(Ordering::Acquire) {
+                    return;
+                }
+                let result = update::check_latest_release(&api_url, CURRENT_VERSION);
+                let _ = tx.send(BgEvent::UpdateChecked {
+                    manual,
+                    checked_at_ms: now_ms(),
+                    result,
+                });
+                waker.wake();
+            });
+    }
+
+    fn ensure_sync_controller(&mut self) -> &mut SyncController {
+        if self.sync.is_none() {
+            let sync_tx = self.tx.clone();
+            self.sync = Some(SyncController::new(self.store.clone(), move |ev| {
+                let _ = sync_tx.send(BgEvent::Sync(ev));
+            }));
+        }
+        self.sync
+            .as_mut()
+            .expect("sync controller just initialized")
+    }
+
+    fn sync_snapshot(&self) -> crate::contracts::SyncRuntimeSnapshot {
+        self.sync
+            .as_ref()
+            .map(SyncController::snapshot)
+            .unwrap_or_default()
+    }
+
+    fn reconcile_sync(&mut self, settings: &AppSettings, waker: Option<Waker>) {
+        if !settings.sync.provider.is_enabled() {
+            if let Some(mut ctrl) = self.sync.take() {
+                ctrl.stop_all();
+            }
+            return;
+        }
+        self.ensure_sync_controller().reconcile(settings, waker);
     }
 
     fn ensure_media_worker(&mut self) -> Option<&MediaWorker> {
@@ -413,14 +536,14 @@ impl CliplyApp {
                             }
                             match store.ingest(snapshot, epoch) {
                                 Ok(
-                                    IngestOutcome::Inserted { .. }
-                                    | IngestOutcome::Deduplicated { .. },
+                                    IngestOutcome::Inserted { id, .. }
+                                    | IngestOutcome::Deduplicated { id, .. },
                                 ) => {
                                     if is_large_payload {
                                         store.shrink_memory();
                                         platform::release_memory_pressure();
                                     }
-                                    let _ = tx.send(BgEvent::RevisionChanged);
+                                    let _ = tx.send(BgEvent::RevisionChanged(Some(id)));
                                     waker.wake();
                                 }
                                 Ok(IngestOutcome::Rejected {
@@ -735,7 +858,14 @@ impl CliplyApp {
         }
         let stats = self.store.stats().unwrap_or_default();
         let custom_fonts = self.store.list_custom_fonts();
-        self.manager = Some(ManagerState::new(settings, stats, custom_fonts));
+        let sync_status = self.sync_snapshot();
+        self.manager = Some(ManagerState::new(
+            settings,
+            stats,
+            custom_fonts,
+            sync_status,
+            self.update_state.clone(),
+        ));
         self.refresh_manager();
         app.open_window(
             manager_window(),
@@ -908,8 +1038,46 @@ impl CliplyApp {
         Ok(())
     }
 
+    /// Local-only delete: deletes only from this machine and detaches sync mapping without
+    /// propagating a remote delete to other devices.
     fn delete_item_and_refresh(&mut self, id: i64) {
-        let _ = self.store.delete(id);
+        if let Ok(true) = self.store.delete(id) {
+            if let Some(sync) = self.sync.as_ref() {
+                sync.notify_local_only_deleted(id);
+            }
+        }
+        self.finalize_deleted_item_ui(id);
+    }
+
+    /// Explicit "Delete Everywhere": deletes locally first; only after local delete succeeds
+    /// enqueues a remote tombstone for synced devices.
+    fn delete_item_everywhere_and_refresh(&mut self, id: i64) {
+        match self.store.delete(id) {
+            Ok(true) => {
+                let notified = self
+                    .sync
+                    .as_ref()
+                    .is_some_and(|sync| sync.notify_local_delete_everywhere(id));
+                if let Some(m) = self.manager.as_mut() {
+                    m.toast_message = Some(if notified {
+                        "已从本机删除，并将同步从其他设备移除".to_string()
+                    } else {
+                        "已从本机删除（云同步未运行，未通知其他设备）".to_string()
+                    });
+                }
+            }
+            Ok(false) => {}
+            Err(err) => {
+                if let Some(m) = self.manager.as_mut() {
+                    m.toast_message = Some(format!("删除失败：{err}"));
+                }
+                return;
+            }
+        }
+        self.finalize_deleted_item_ui(id);
+    }
+
+    fn finalize_deleted_item_ui(&mut self, id: i64) {
         self.thumbs.remove_item(id);
         self.failed_thumbs.remove(&id);
         if let Some(p) = self.picker.as_mut() {
@@ -936,7 +1104,7 @@ impl CliplyApp {
         res
     }
 
-    fn apply_settings(&mut self, mut next: AppSettings) -> (bool, bool, bool) {
+    fn apply_settings(&mut self, mut next: AppSettings) -> SettingsApplyOutcome {
         let prev = self.store.settings();
         next.sanitize();
         let mut warning: Option<String> = None;
@@ -972,8 +1140,9 @@ impl CliplyApp {
                 if let Ok(mut guard) = self.shared_settings.lock() {
                     *guard = saved.clone();
                 }
-                if let Some(tray) = self.tray.as_ref() {
-                    tray.update_menu(saved.paused, self.ignore_next_once.load(Ordering::Acquire));
+                self.refresh_tray_menu();
+                if saved.sync != prev.sync {
+                    self.reconcile_sync(&saved, self.waker.clone());
                 }
                 if preview_disabled {
                     self.invalidate_media_state(false);
@@ -982,8 +1151,10 @@ impl CliplyApp {
                         self.load_manager_detail(sel_id);
                     }
                 }
+                let sync_snap = self.sync_snapshot();
                 if let Some(m) = self.manager.as_mut() {
                     m.settings_draft = saved.clone();
+                    m.sync_status = sync_snap;
                     m.pending_eviction_preview = self
                         .store
                         .estimate_eviction(saved.max_items, saved.retention_days, saved.max_disk_mb)
@@ -998,7 +1169,12 @@ impl CliplyApp {
                         "设置已保存".to_string()
                     });
                 }
-                (style_changed, theme_changed, font_changed)
+                SettingsApplyOutcome {
+                    saved: true,
+                    style_changed,
+                    theme_changed,
+                    font_changed,
+                }
             }
             Err(err) => {
                 eprintln!("[cliply] save settings failed: {err}");
@@ -1006,7 +1182,12 @@ impl CliplyApp {
                     m.settings_draft = prev;
                     m.toast_message = Some(format!("保存设置失败：{err}"));
                 }
-                (false, false, false)
+                SettingsApplyOutcome {
+                    saved: false,
+                    style_changed: false,
+                    theme_changed: false,
+                    font_changed: false,
+                }
             }
         }
     }
@@ -1018,20 +1199,40 @@ impl CliplyApp {
             }
             return;
         };
-        self.running.store(false, Ordering::Release);
-        if let Some(worker) = self.media_worker.as_ref() {
-            worker.stop();
-        }
-        self.tray = None;
-        self.shortcuts = None;
+        let current_pid = std::process::id().to_string();
+        // Release single-instance lock only right before spawning; if spawn fails, re-acquire
+        // immediately without tearing down tray, shortcuts, or background workers.
+        let prev_guard = self.instance_guard.take();
+        drop(prev_guard);
+
         if std::process::Command::new(exe)
-            .arg("--settings")
+            .args(["--settings", "--wait-pid", &current_pid])
             .spawn()
             .is_ok()
         {
+            self.running.store(false, Ordering::Release);
+            if let Some(mut ctrl) = self.sync.take() {
+                ctrl.stop_all();
+            }
+            if let Some(worker) = self.media_worker.as_ref() {
+                worker.stop();
+            }
+            self.tray = None;
+            self.shortcuts = None;
             app.quit();
         } else {
-            self.running.store(true, Ordering::Release);
+            if let Ok(AcquireOutcome::Primary(mut guard)) =
+                acquire_single_instance(self.store.data_dir(), None)
+            {
+                let tx = self.tx.clone();
+                guard.start_listener(
+                    move |cmd| {
+                        let _ = tx.send(BgEvent::RemoteCommand(cmd));
+                    },
+                    app.waker(),
+                );
+                self.instance_guard = Some(guard);
+            }
             if let Some(m) = self.manager.as_mut() {
                 m.toast_message = Some("字体已保存，重启后生效".to_string());
             }
@@ -1065,7 +1266,22 @@ impl App for CliplyApp {
                 }
             }
             let _ = self.sync_shortcuts_for(&app.waker(), &mut s, &prev);
+            if let Some(guard) = self.instance_guard.as_mut() {
+                let tx = self.tx.clone();
+                guard.start_listener(
+                    move |cmd| {
+                        let _ = tx.send(BgEvent::RemoteCommand(cmd));
+                    },
+                    app.waker(),
+                );
+            }
             self.start_poller(app.waker());
+            if s.sync.provider.is_enabled() {
+                self.reconcile_sync(&s, Some(app.waker()));
+            }
+            if update::should_auto_check(s.auto_check_updates, s.last_update_check_ms, now_ms()) {
+                self.trigger_update_check(false, Duration::from_secs(4));
+            }
         }
 
         // 1. Drain tray events
@@ -1078,13 +1294,15 @@ impl App for CliplyApp {
                         TrayClickAction::Manager => self.open_manager(app),
                     },
                     TrayEvent::OpenManager => self.open_manager(app),
+                    TrayEvent::OpenUpdate => {
+                        self.pending_open_manager = true;
+                        self.pending_open_manager_tab = Some(ManagerTab::Settings);
+                    }
                     TrayEvent::TogglePause => self.toggle_pause(),
                     TrayEvent::IgnoreNextCopy => {
                         let next = !self.ignore_next_once.load(Ordering::Acquire);
                         self.ignore_next_once.store(next, Ordering::Release);
-                        if let Some(t) = self.tray.as_ref() {
-                            t.update_menu(self.store.settings().paused, next);
-                        }
+                        self.refresh_tray_menu();
                     }
                     TrayEvent::ClearAllUnpinned => {
                         let res = self.clear_scope_and_refresh(ClearScope::AllUnpinned);
@@ -1098,6 +1316,9 @@ impl App for CliplyApp {
                     }
                     TrayEvent::Quit => {
                         self.running.store(false, Ordering::Release);
+                        if let Some(mut ctrl) = self.sync.take() {
+                            ctrl.stop_all();
+                        }
                         if let Some(worker) = self.media_worker.as_ref() {
                             worker.stop();
                         }
@@ -1141,9 +1362,12 @@ impl App for CliplyApp {
         let mut need_refresh = false;
         for ev in self.rx.try_iter().collect::<Vec<_>>() {
             match ev {
-                BgEvent::RevisionChanged => {
+                BgEvent::RevisionChanged(captured_id) => {
                     need_refresh = true;
                     self.quota_warning = None;
+                    if let (Some(id), Some(sync)) = (captured_id, self.sync.as_ref()) {
+                        sync.notify_local_item_captured(id);
+                    }
                 }
                 BgEvent::QuotaWarning(msg) => {
                     self.quota_warning = Some(msg);
@@ -1189,11 +1413,139 @@ impl App for CliplyApp {
                     }
                 }
                 BgEvent::MenuDirty => {
-                    if let Some(t) = self.tray.as_ref() {
-                        t.update_menu(
-                            self.store.settings().paused,
-                            self.ignore_next_once.load(Ordering::Acquire),
-                        );
+                    self.refresh_tray_menu();
+                }
+                BgEvent::RemoteCommand(cmd) => match cmd {
+                    InstanceCommand::OpenPicker => self.pending_open_picker = true,
+                    InstanceCommand::OpenManager => self.pending_open_manager = true,
+                    InstanceCommand::OpenSettings => {
+                        self.pending_open_manager = true;
+                        self.pending_open_manager_tab = Some(ManagerTab::Settings);
+                    }
+                },
+                BgEvent::Sync(sync_ev) => {
+                    let local_mutated = self
+                        .sync
+                        .as_mut()
+                        .is_some_and(|ctrl| ctrl.apply_event(&sync_ev));
+                    let current_settings = self.store.settings();
+                    if matches!(
+                        sync_ev,
+                        SyncControllerEvent::AuthFinished { result: Ok(()), .. }
+                    ) {
+                        self.reconcile_sync(&current_settings, self.waker.clone());
+                    }
+                    let sync_snap = self.sync_snapshot();
+                    if let Some(m) = self.manager.as_mut() {
+                        m.sync_status = sync_snap;
+                        match &sync_ev {
+                            SyncControllerEvent::AuthFinished { result: Ok(()), .. } => {
+                                m.toast_message = Some("已连接 Google Drive".to_string());
+                            }
+                            SyncControllerEvent::AuthFinished { result: Err(e), .. } => {
+                                m.toast_message = Some(e.clone());
+                            }
+                            SyncControllerEvent::CloudCleared { result: Ok(n), .. } => {
+                                m.sync_toast = Some(SyncNotice {
+                                    tone: SyncNoticeTone::Success,
+                                    message: format!("已清除云端 {n} 个同步分片（保留本机记录）"),
+                                });
+                            }
+                            SyncControllerEvent::CloudCleared { result: Err(e), .. } => {
+                                m.sync_toast = Some(SyncNotice {
+                                    tone: SyncNoticeTone::Error,
+                                    message: e.clone(),
+                                });
+                            }
+                            SyncControllerEvent::StatusUpdated {
+                                notice: Some(notice),
+                                ..
+                            } => {
+                                m.sync_toast = Some(notice.clone());
+                            }
+                            SyncControllerEvent::StatusUpdated { notice: None, .. } => {}
+                        }
+                    }
+                    if local_mutated {
+                        need_refresh = true;
+                    }
+                }
+                BgEvent::UpdateChecked {
+                    manual,
+                    checked_at_ms,
+                    result,
+                } => {
+                    self.update_checking = false;
+                    match result {
+                        Ok(Some(info)) => {
+                            let mut saved = self.store.settings();
+                            saved.last_update_check_ms = Some(checked_at_ms);
+                            if manual
+                                && saved.skipped_update_version.as_deref()
+                                    == Some(info.version.as_str())
+                            {
+                                saved.skipped_update_version = None;
+                            }
+                            if let Ok(updated) = self.store.update_settings(saved) {
+                                if let Ok(mut guard) = self.shared_settings.lock() {
+                                    *guard = updated.clone();
+                                }
+                                if let Some(m) = self.manager.as_mut() {
+                                    m.settings_draft = updated;
+                                }
+                            }
+                            let ver = info.version.clone();
+                            self.update_state = UpdateCheckState::Available(info);
+                            if let Some(m) = self.manager.as_mut() {
+                                m.update_state = self.update_state.clone();
+                                if manual {
+                                    m.toast_message = Some(format!("发现新版本 v{ver}"));
+                                }
+                            }
+                            self.refresh_tray_menu();
+                        }
+                        Ok(None) => {
+                            let mut saved = self.store.settings();
+                            saved.last_update_check_ms = Some(checked_at_ms);
+                            if let Ok(updated) = self.store.update_settings(saved) {
+                                if let Ok(mut guard) = self.shared_settings.lock() {
+                                    *guard = updated.clone();
+                                }
+                                if let Some(m) = self.manager.as_mut() {
+                                    m.settings_draft = updated;
+                                }
+                            }
+                            self.update_state = UpdateCheckState::UpToDate { checked_at_ms };
+                            if let Some(m) = self.manager.as_mut() {
+                                m.update_state = self.update_state.clone();
+                                if manual {
+                                    m.toast_message =
+                                        Some(format!("当前已是最新版本（v{CURRENT_VERSION}）"));
+                                }
+                            }
+                            self.refresh_tray_menu();
+                        }
+                        Err(err) => {
+                            if manual {
+                                self.update_state = UpdateCheckState::Failed(err.clone());
+                                if let Some(m) = self.manager.as_mut() {
+                                    m.update_state = self.update_state.clone();
+                                    m.toast_message = Some(format!("检查更新失败：{err}"));
+                                }
+                            } else {
+                                // Persist attempt timestamp so failed automatic checks still honor the 24h throttle.
+                                let mut saved = self.store.settings();
+                                saved.last_update_check_ms = Some(checked_at_ms);
+                                if let Ok(updated) = self.store.update_settings(saved) {
+                                    if let Ok(mut guard) = self.shared_settings.lock() {
+                                        *guard = updated.clone();
+                                    }
+                                    if let Some(m) = self.manager.as_mut() {
+                                        m.settings_draft = updated;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1328,7 +1680,11 @@ impl App for CliplyApp {
                     ui.close_window();
                 }
                 PickerAction::TogglePin { id } => {
-                    let _ = self.store.toggle_pin(id);
+                    if let Ok(pinned) = self.store.toggle_pin(id) {
+                        if let Some(sync) = self.sync.as_ref() {
+                            sync.notify_local_pin_changed(id, pinned);
+                        }
+                    }
                     self.refresh_picker();
                     self.refresh_manager();
                 }
@@ -1411,12 +1767,19 @@ impl App for CliplyApp {
                     }
                 },
                 ManagerAction::TogglePin { id } => {
-                    let _ = self.store.toggle_pin(id);
+                    if let Ok(pinned) = self.store.toggle_pin(id) {
+                        if let Some(sync) = self.sync.as_ref() {
+                            sync.notify_local_pin_changed(id, pinned);
+                        }
+                    }
                     self.refresh_manager();
                     self.refresh_picker();
                     self.load_manager_detail(id);
                 }
                 ManagerAction::Delete { id } => self.delete_item_and_refresh(id),
+                ManagerAction::DeleteEverywhere { id } => {
+                    self.delete_item_everywhere_and_refresh(id);
+                }
                 ManagerAction::SaveImage { id } => {
                     if let Ok(Some(detail)) = self.store.detail_preview(id) {
                         if let Some(ref src) = detail.image_blob_path {
@@ -1469,13 +1832,13 @@ impl App for CliplyApp {
                     let _ = platform::open_path(self.store.data_dir());
                 }
                 ManagerAction::UpdateSettings(next) => {
-                    let (style_changed, theme_changed, font_changed) = self.apply_settings(next);
-                    if font_changed {
+                    let outcome = self.apply_settings(*next);
+                    if outcome.font_changed {
                         self.pending_relaunch_to_settings = true;
                         if let Some(w) = self.waker.as_ref() {
                             w.wake();
                         }
-                    } else if style_changed {
+                    } else if outcome.style_changed {
                         if let Some(tab) = self.manager.as_ref().map(|m| m.tab) {
                             self.pending_reopen_manager_tab = Some(tab);
                         }
@@ -1484,7 +1847,7 @@ impl App for CliplyApp {
                         if let Some(w) = self.waker.as_ref() {
                             w.wake();
                         }
-                    } else if theme_changed {
+                    } else if outcome.theme_changed {
                         let saved = self.store.settings();
                         let (light, dark) =
                             themes_for_appearance(saved.panel_style, saved.theme_mode);
@@ -1501,14 +1864,14 @@ impl App for CliplyApp {
                         if let Some(m) = self.manager.as_mut() {
                             m.custom_fonts = self.store.list_custom_fonts();
                         }
-                        let (_, _, font_changed) = self.apply_settings(next);
-                        if font_changed {
+                        let outcome = self.apply_settings(next);
+                        if outcome.saved {
+                            // Always hot-relaunch on successful save (including overwriting a
+                            // same-named font file) so `FontSet` reloads updated bytes cleanly.
                             self.pending_relaunch_to_settings = true;
                             if let Some(w) = self.waker.as_ref() {
                                 w.wake();
                             }
-                        } else if let Some(m) = self.manager.as_mut() {
-                            m.toast_message = Some(format!("已导入字体：{}", entry.display_name));
                         }
                     }
                     Err(err) => {
@@ -1530,8 +1893,8 @@ impl App for CliplyApp {
                                 m.custom_fonts = self.store.list_custom_fonts();
                             }
                             if was_active {
-                                let (_, _, font_changed) = self.apply_settings(next);
-                                if font_changed {
+                                let outcome = self.apply_settings(next);
+                                if outcome.font_changed {
                                     self.pending_relaunch_to_settings = true;
                                     if let Some(w) = self.waker.as_ref() {
                                         w.wake();
@@ -1556,6 +1919,153 @@ impl App for CliplyApp {
                 }
                 ManagerAction::TogglePause => self.toggle_pause(),
                 ManagerAction::RequestThumbs(ids) => self.schedule_thumb_decodes(ids),
+                ManagerAction::SyncConnectGoogle => {
+                    let s = self.store.settings();
+                    if let Some(waker) = self.waker.clone() {
+                        let res = self
+                            .ensure_sync_controller()
+                            .start_google_connect(s.sync.google_client_id.as_deref(), waker);
+                        let sync_snap = self.sync_snapshot();
+                        if let Some(m) = self.manager.as_mut() {
+                            m.sync_status = sync_snap;
+                            m.toast_message = Some(match res {
+                                Ok(()) => "请在浏览器中完成 Google 授权".to_string(),
+                                Err(err) => err,
+                            });
+                        }
+                    }
+                }
+                ManagerAction::SyncDisconnectGoogle => {
+                    let res = self.ensure_sync_controller().disconnect_google();
+                    let sync_snap = self.sync_snapshot();
+                    if let Some(m) = self.manager.as_mut() {
+                        m.sync_status = sync_snap;
+                        m.sync_pwd_editing = false;
+                        m.sync_pwd_input_1.clear();
+                        m.sync_pwd_input_2.clear();
+                        m.toast_message = Some(match res {
+                            Ok(()) => "已退出 Google Drive（保留本机记录）".to_string(),
+                            Err(err) => err,
+                        });
+                    }
+                }
+                ManagerAction::SyncNow => {
+                    let s = self.store.settings();
+                    if !s.sync.has_any_scope() {
+                        if let Some(m) = self.manager.as_mut() {
+                            m.sync_toast = Some(SyncNotice {
+                                tone: SyncNoticeTone::Info,
+                                message: "请至少开启一项同步范围".to_string(),
+                            });
+                        }
+                    } else if s.sync.paused {
+                        if let Some(m) = self.manager.as_mut() {
+                            m.sync_toast = Some(SyncNotice {
+                                tone: SyncNoticeTone::Info,
+                                message: "云同步已暂停，请先取消暂停".to_string(),
+                            });
+                        }
+                    } else if self
+                        .sync
+                        .as_ref()
+                        .is_some_and(|sync| sync.trigger_sync_now())
+                    {
+                        if let Some(m) = self.manager.as_mut() {
+                            m.sync_toast = Some(SyncNotice {
+                                tone: SyncNoticeTone::Info,
+                                message: "正在同步…".to_string(),
+                            });
+                        }
+                    } else if let Some(m) = self.manager.as_mut() {
+                        m.sync_toast = Some(SyncNotice {
+                            tone: SyncNoticeTone::Error,
+                            message: "同步服务尚未就绪".to_string(),
+                        });
+                    }
+                }
+                ManagerAction::SyncEnablePassword(passphrase) => {
+                    let mut next = self.store.settings();
+                    let provider = next.sync.provider;
+                    let res = self
+                        .ensure_sync_controller()
+                        .set_sync_password(provider, &passphrase);
+                    match res {
+                        Ok(()) => {
+                            next.sync.password_protected = true;
+                            let _ = self.apply_settings(next.clone());
+                            self.reconcile_sync(&next, self.waker.clone());
+                            let sync_snap = self.sync_snapshot();
+                            if let Some(m) = self.manager.as_mut() {
+                                m.sync_status = sync_snap;
+                                m.sync_pwd_editing = false;
+                                m.sync_pwd_input_1.clear();
+                                m.sync_pwd_input_2.clear();
+                                m.toast_message = Some("已启用同步密码保护".to_string());
+                            }
+                        }
+                        Err(err) => {
+                            let sync_snap = self.sync_snapshot();
+                            if let Some(m) = self.manager.as_mut() {
+                                m.sync_status = sync_snap;
+                                m.toast_message = Some(err);
+                            }
+                        }
+                    }
+                }
+                ManagerAction::SyncDisablePassword => {
+                    let mut next = self.store.settings();
+                    let provider = next.sync.provider;
+                    let res = self.ensure_sync_controller().clear_sync_password(provider);
+                    match res {
+                        Ok(()) => {
+                            next.sync.password_protected = false;
+                            let _ = self.apply_settings(next.clone());
+                            self.reconcile_sync(&next, self.waker.clone());
+                            let sync_snap = self.sync_snapshot();
+                            if let Some(m) = self.manager.as_mut() {
+                                m.sync_status = sync_snap;
+                                m.toast_message = Some("已关闭同步密码保护".to_string());
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(m) = self.manager.as_mut() {
+                                m.toast_message = Some(err);
+                            }
+                        }
+                    }
+                }
+                ManagerAction::SyncClearCloud => {
+                    if let Some(sync) = self.sync.as_ref() {
+                        sync.trigger_clear_cloud();
+                    }
+                    if let Some(m) = self.manager.as_mut() {
+                        m.toast_message = Some("正在清除云端数据…".to_string());
+                    }
+                }
+                ManagerAction::CheckUpdates => {
+                    self.trigger_update_check(true, Duration::ZERO);
+                }
+                ManagerAction::OpenUpdateRelease(url) => {
+                    if let Err(err) = platform::open_url(&url) {
+                        if let Some(m) = self.manager.as_mut() {
+                            m.toast_message = Some(format!("打开下载页失败：{err}"));
+                        }
+                    }
+                }
+                ManagerAction::SkipUpdateVersion(ver) => {
+                    let mut next = self.store.settings();
+                    next.skipped_update_version = Some(ver.clone());
+                    if let Ok(saved) = self.store.update_settings(next) {
+                        if let Ok(mut guard) = self.shared_settings.lock() {
+                            *guard = saved.clone();
+                        }
+                        if let Some(m) = self.manager.as_mut() {
+                            m.settings_draft = saved;
+                            m.toast_message = Some(format!("已跳过 v{ver} 更新提醒"));
+                        }
+                        self.refresh_tray_menu();
+                    }
+                }
             }
         }
     }
@@ -1571,11 +2081,48 @@ impl App for CliplyApp {
 }
 
 pub fn run_app() -> Result<(), cpui::Error> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--wait-pid" {
+            if let Some(pid) = args.get(i + 1).and_then(|s| s.parse::<u32>().ok()) {
+                platform::wait_for_process_exit(pid, 2500);
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+
+    let mut forward_cmd: Option<InstanceCommand> = None;
+    for arg in &args {
+        match arg.as_str() {
+            "--picker" => forward_cmd = Some(InstanceCommand::OpenPicker),
+            "--manager" => forward_cmd = Some(InstanceCommand::OpenManager),
+            "--settings" => forward_cmd = Some(InstanceCommand::OpenSettings),
+            _ => {}
+        }
+    }
+
+    let data_dir = crate::storage::default_data_dir();
+    let instance_guard = match acquire_single_instance(&data_dir, forward_cmd) {
+        Ok(AcquireOutcome::Primary(guard)) => Some(guard),
+        Ok(AcquireOutcome::ForwardedToExisting) => return Ok(()),
+        Ok(AcquireOutcome::AlreadyRunning) => {
+            eprintln!("[cliply] another instance is already running for this data directory");
+            return Ok(());
+        }
+        Err(err) => {
+            eprintln!("[cliply] failed to acquire single-instance lock: {err}");
+            return Ok(());
+        }
+    };
+
     // Disable macOS heuristic AutoFill BEFORE AppKit / winit initializes to prevent
     // macOS from spawning the 12+ MiB companion "AutoFill (Cliply)" XPC process.
     platform::disable_autofill();
 
-    let store = match ClipboardStore::open_default() {
+    let store = match ClipboardStore::open(&data_dir) {
         Ok(s) => s,
         Err(err) => {
             eprintln!("[cliply] failed to open data store: {err}");
@@ -1594,8 +2141,8 @@ pub fn run_app() -> Result<(), cpui::Error> {
         font_set.ui = vec![FontSpec::Path(font_path)];
         options = options.fonts(font_set);
     }
-    let mut app = CliplyApp::new(store);
-    for arg in std::env::args().skip(1) {
+    let mut app = CliplyApp::new(store, instance_guard);
+    for arg in &args {
         match arg.as_str() {
             "--picker" => app.pending_open_picker = true,
             "--manager" => app.pending_open_manager = true,

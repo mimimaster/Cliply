@@ -58,6 +58,52 @@ CREATE INDEX IF NOT EXISTS idx_items_kind
     ON items(kind, pinned DESC, last_used_at_ms DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_items_unpinned_evict
     ON items(pinned, last_used_at_ms ASC, id ASC);
+CREATE TABLE IF NOT EXISTS storage_meta (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    unpinned_count INTEGER NOT NULL DEFAULT 0,
+    pinned_count INTEGER NOT NULL DEFAULT 0,
+    total_blob_bytes INTEGER NOT NULL DEFAULT 0,
+    total_thumb_bytes INTEGER NOT NULL DEFAULT 0,
+    meta_version INTEGER NOT NULL DEFAULT 1
+);
+"#;
+
+const STORAGE_META_TRIGGERS_SQL: &str = r#"
+CREATE TRIGGER IF NOT EXISTS items_meta_ai AFTER INSERT ON items BEGIN
+    UPDATE storage_meta
+    SET unpinned_count = unpinned_count + CASE WHEN new.pinned = 0 THEN 1 ELSE 0 END,
+        pinned_count = pinned_count + CASE WHEN new.pinned != 0 THEN 1 ELSE 0 END,
+        total_blob_bytes = total_blob_bytes + new.blob_disk_bytes,
+        total_thumb_bytes = total_thumb_bytes + new.thumb_disk_bytes
+    WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS items_meta_ad AFTER DELETE ON items BEGIN
+    UPDATE storage_meta
+    SET unpinned_count = MAX(0, unpinned_count - CASE WHEN old.pinned = 0 THEN 1 ELSE 0 END),
+        pinned_count = MAX(0, pinned_count - CASE WHEN old.pinned != 0 THEN 1 ELSE 0 END),
+        total_blob_bytes = MAX(0, total_blob_bytes - old.blob_disk_bytes),
+        total_thumb_bytes = MAX(0, total_thumb_bytes - old.thumb_disk_bytes)
+    WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS items_meta_au
+AFTER UPDATE OF pinned, blob_disk_bytes, thumb_disk_bytes ON items BEGIN
+    UPDATE storage_meta
+    SET unpinned_count = MAX(
+            0,
+            unpinned_count
+            - CASE WHEN old.pinned = 0 THEN 1 ELSE 0 END
+            + CASE WHEN new.pinned = 0 THEN 1 ELSE 0 END
+        ),
+        pinned_count = MAX(
+            0,
+            pinned_count
+            - CASE WHEN old.pinned != 0 THEN 1 ELSE 0 END
+            + CASE WHEN new.pinned != 0 THEN 1 ELSE 0 END
+        ),
+        total_blob_bytes = MAX(0, total_blob_bytes - old.blob_disk_bytes + new.blob_disk_bytes),
+        total_thumb_bytes = MAX(0, total_thumb_bytes - old.thumb_disk_bytes + new.thumb_disk_bytes)
+    WHERE id = 1;
+END;
 "#;
 
 const FTS_SQL: &str = r#"
@@ -205,7 +251,9 @@ impl ClipboardDb {
             )
         })?;
 
-        migrate_disk_byte_columns(&conn, blobs)?;
+        let mut conn = conn;
+        let migrated_disk_cols = migrate_disk_byte_columns(&mut conn, blobs)?;
+        ensure_storage_meta(&mut conn, migrated_disk_cols)?;
 
         #[cfg(unix)]
         {
@@ -216,7 +264,7 @@ impl ClipboardDb {
             }
         }
 
-        let fts_enabled = ensure_bounded_fts(&conn);
+        let fts_enabled = ensure_bounded_fts(&mut conn);
 
         Ok(Self {
             conn,
@@ -234,13 +282,8 @@ impl ClipboardDb {
         blobs: &BlobStore,
     ) -> Result<usize, String> {
         let cap = max_items.max(1);
-        let unpinned_count: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM items WHERE pinned = 0", [], |row| {
-                row.get(0)
-            })
-            .map_err(|err| format!("启动检查条数失败: {err}"))?;
-        let excess = (unpinned_count.max(0) as usize).saturating_sub(cap);
+        let unpinned_count = read_unpinned_count(&self.conn)?;
+        let excess = unpinned_count.saturating_sub(cap);
         if excess == 0 {
             return Ok(0);
         }
@@ -310,11 +353,11 @@ impl ClipboardDb {
         let (b, t): (i64, i64) = self
             .conn
             .query_row(
-                "SELECT COALESCE(SUM(blob_disk_bytes), 0), COALESCE(SUM(thumb_disk_bytes), 0) FROM items",
+                "SELECT total_blob_bytes, total_thumb_bytes FROM storage_meta WHERE id = 1",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .map_err(|err| format!("统计磁盘追踪字节失败: {err}"))?;
+            .map_err(|err| format!("读取磁盘追踪账本失败: {err}"))?;
         Ok((b.max(0) as u64, t.max(0) as u64))
     }
 
@@ -782,25 +825,25 @@ impl ClipboardDb {
             return Ok(None);
         };
 
+        let had_text_blob = text_blob.is_some();
         if let Some(ref rel) = text_blob {
             if text_byte_limit.is_none() {
                 let raw = blobs.read_blob(rel)?;
                 plain_text = Some(String::from_utf8_lossy(&raw).into_owned());
-            } else if let Some(ref mut preview) = plain_text {
-                if !preview.ends_with("（预览已截断，完整内容将在复制/粘贴时还原）")
-                {
-                    preview.push_str("\n…（预览已截断，完整内容将在复制/粘贴时还原）");
-                }
             }
         }
 
         if let (Some(limit), Some(ref mut text)) = (text_byte_limit, plain_text.as_mut()) {
+            let mut truncated = had_text_blob;
             if text.len() > limit {
                 let mut end = limit;
                 while end > 0 && !text.is_char_boundary(end) {
                     end -= 1;
                 }
                 text.truncate(end);
+                truncated = true;
+            }
+            if truncated {
                 text.push_str("\n…（预览已截断，完整内容将在复制/粘贴时还原）");
             }
         }
@@ -1141,6 +1184,656 @@ impl ClipboardDb {
         self.revision = self.revision.saturating_add(1);
         Ok(rel)
     }
+
+    /// Sets `pinned` explicitly (idempotent) for sync reconciliation without triggering local capture.
+    pub fn set_pinned_exact(&mut self, id: i64, pinned: bool) -> Result<bool, String> {
+        let val = if pinned { 1i64 } else { 0i64 };
+        let updated = self
+            .conn
+            .execute(
+                "UPDATE items SET pinned = ?1 WHERE id = ?2 AND pinned != ?1",
+                params![val, id],
+            )
+            .map_err(|err| format!("更新置顶状态失败 (id={id}): {err}"))?;
+        if updated > 0 {
+            self.revision = self.revision.saturating_add(1);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Lists all locally pinned text/link items with their full lossless UTF-8 body.
+    /// Only invoked when the user explicitly opts in to uploading existing pinned items.
+    pub fn list_pinned_text_items(
+        &self,
+        blobs: &BlobStore,
+    ) -> Result<Vec<PinnedTextRecord>, String> {
+        type RawRow = (
+            i64,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            i64,
+            i64,
+        );
+        let rows: Vec<RawRow> = {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, kind, content_hash, plain_text, text_blob, created_at_ms, last_used_at_ms
+                     FROM items
+                     WHERE pinned = 1 AND kind IN ('text', 'link')
+                     ORDER BY created_at_ms ASC, id ASC",
+                )
+                .map_err(|err| format!("查询置顶文本失败: {err}"))?;
+            let collected = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                })
+                .map_err(|err| format!("读取置顶文本失败: {err}"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|err| format!("解析置顶文本失败: {err}"))?;
+            collected
+        };
+
+        let mut out = Vec::with_capacity(rows.len());
+        for (id, kind_raw, content_hash, plain_text, text_blob, created_at_ms, last_used_at_ms) in
+            rows
+        {
+            let kind = match ItemKind::parse(&kind_raw) {
+                k @ (ItemKind::Text | ItemKind::Link) => k,
+                _ => continue,
+            };
+            let full_text = if let Some(ref rel) = text_blob {
+                let raw = blobs.read_blob(rel)?;
+                String::from_utf8_lossy(&raw).into_owned()
+            } else {
+                plain_text.unwrap_or_default()
+            };
+            if !full_text.is_empty() {
+                out.push(PinnedTextRecord {
+                    id,
+                    kind,
+                    content_hash,
+                    plain_text: full_text,
+                    created_at_ms,
+                    last_used_at_ms,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Lists up to `limit` most recent unpinned text/link items whose byte size is within `max_bytes`.
+    pub fn list_recent_text_items(
+        &self,
+        limit: usize,
+        max_bytes: usize,
+        blobs: &BlobStore,
+    ) -> Result<Vec<PinnedTextRecord>, String> {
+        if limit == 0 || max_bytes == 0 {
+            return Ok(Vec::new());
+        }
+        type RawRow = (
+            i64,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            i64,
+            i64,
+        );
+        let rows: Vec<RawRow> = {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, kind, content_hash, plain_text, text_blob, created_at_ms, last_used_at_ms
+                     FROM items
+                     WHERE pinned = 0
+                       AND kind IN ('text', 'link')
+                       AND byte_size > 0
+                       AND byte_size <= ?1
+                     ORDER BY last_used_at_ms DESC, id DESC
+                     LIMIT ?2",
+                )
+                .map_err(|err| format!("查询最近文本历史失败: {err}"))?;
+            let collected = stmt
+                .query_map(params![max_bytes as i64, limit as i64], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                })
+                .map_err(|err| format!("读取最近文本历史失败: {err}"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|err| format!("解析最近文本历史失败: {err}"))?;
+            collected
+        };
+
+        let mut out = Vec::with_capacity(rows.len());
+        for (id, kind_raw, content_hash, plain_text, text_blob, created_at_ms, last_used_at_ms) in
+            rows.into_iter().rev()
+        {
+            let kind = match ItemKind::parse(&kind_raw) {
+                k @ (ItemKind::Text | ItemKind::Link) => k,
+                _ => continue,
+            };
+            let full_text = if let Some(ref rel) = text_blob {
+                let raw = blobs.read_blob(rel)?;
+                String::from_utf8_lossy(&raw).into_owned()
+            } else {
+                plain_text.unwrap_or_default()
+            };
+            if !full_text.is_empty() && full_text.len() <= max_bytes {
+                out.push(PinnedTextRecord {
+                    id,
+                    kind,
+                    content_hash,
+                    plain_text: full_text,
+                    created_at_ms,
+                    last_used_at_ms,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Lists up to `limit` most recent image items (metadata only, zero PNG reads) within `max_bytes`.
+    pub fn list_recent_image_items(
+        &self,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<ImageSyncRecord>, String> {
+        if limit == 0 || max_bytes == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, content_hash, COALESCE(width, 0), COALESCE(height, 0), pinned, byte_size, created_at_ms, last_used_at_ms
+                 FROM items
+                 WHERE kind = 'image'
+                   AND image_blob IS NOT NULL
+                   AND byte_size > 0
+                   AND byte_size <= ?1
+                 ORDER BY last_used_at_ms DESC, id DESC
+                 LIMIT ?2",
+            )
+            .map_err(|err| format!("查询最近图片历史失败: {err}"))?;
+        let mut rows = stmt
+            .query_map(params![max_bytes as i64, limit as i64], |row| {
+                Ok(ImageSyncRecord {
+                    id: row.get(0)?,
+                    content_hash: row.get(1)?,
+                    width: row.get::<_, i64>(2)?.max(0) as u32,
+                    height: row.get::<_, i64>(3)?.max(0) as u32,
+                    pinned: row.get::<_, i64>(4)? != 0,
+                    byte_size: row.get::<_, i64>(5)?.max(0) as usize,
+                    created_at_ms: row.get(6)?,
+                    last_used_at_ms: row.get(7)?,
+                })
+            })
+            .map_err(|err| format!("读取最近图片历史失败: {err}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| format!("解析最近图片历史失败: {err}"))?;
+        rows.reverse();
+        Ok(rows)
+    }
+
+    /// Returns the highest local `items.id` currently stored (0 if empty).
+    pub fn max_item_id(&self) -> Result<i64, String> {
+        self.conn
+            .query_row("SELECT COALESCE(MAX(id), 0) FROM items", [], |r| r.get(0))
+            .map_err(|err| format!("查询最大条目 ID 失败: {err}"))
+    }
+
+    /// Reads PNG bytes for one image item on demand (used when materializing an image sync segment).
+    pub fn read_image_bytes(
+        &self,
+        id: i64,
+        blobs: &BlobStore,
+    ) -> Result<Option<(ImageSyncRecord, Vec<u8>)>, String> {
+        type RawImg = (i64, String, Option<String>, i64, i64, i64, i64, i64, i64);
+        let row: Option<RawImg> = self
+            .conn
+            .query_row(
+                "SELECT id, content_hash, image_blob, COALESCE(width, 0), COALESCE(height, 0), pinned, byte_size, created_at_ms, last_used_at_ms
+                 FROM items
+                 WHERE id = ?1 AND kind = 'image'",
+                params![id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|err| format!("查询图片记录 {id} 失败: {err}"))?;
+
+        let Some((
+            id,
+            content_hash,
+            Some(rel),
+            width,
+            height,
+            pinned,
+            byte_size,
+            created_at_ms,
+            last_used_at_ms,
+        )) = row
+        else {
+            return Ok(None);
+        };
+        let bytes = blobs.read_blob(&rel)?;
+        let rec = ImageSyncRecord {
+            id,
+            content_hash,
+            width: width.max(0) as u32,
+            height: height.max(0) as u32,
+            pinned: pinned != 0,
+            byte_size: bytes.len().max(byte_size.max(0) as usize),
+            created_at_ms,
+            last_used_at_ms,
+        };
+        Ok(Some((rec, bytes)))
+    }
+}
+
+/// Result of applying a synced remote pinned text/link into the local database.
+#[derive(Debug, Clone)]
+pub struct RemotePinApplyResult {
+    pub local_id: i64,
+    pub content_hash: String,
+    /// `true` when an already-existing local row (possibly with richer RTF/HTML/source) was
+    /// pinned and reused; `false` when a brand-new row was inserted exclusively from remote sync.
+    pub reused_existing: bool,
+}
+
+/// Applies a remote synced pinned text/link into the local database without touching
+/// the system clipboard. If a local item already has the exact same full plain text
+/// (even with richer local RTF/HTML or source app metadata), pins and reuses it intact.
+/// Enforces local `settings.max_disk_bytes()` before inserting new items.
+impl ClipboardDb {
+    pub fn apply_remote_pinned_text(
+        &mut self,
+        plain_text: &str,
+        created_at_ms: i64,
+        settings: &AppSettings,
+        blobs: &BlobStore,
+    ) -> Result<RemotePinApplyResult, String> {
+        self.apply_remote_text(plain_text, created_at_ms, true, settings, blobs)
+    }
+
+    pub fn apply_remote_text(
+        &mut self,
+        plain_text: &str,
+        created_at_ms: i64,
+        pinned: bool,
+        settings: &AppSettings,
+        blobs: &BlobStore,
+    ) -> Result<RemotePinApplyResult, String> {
+        let prepared = prepare_item(
+            CapturePayload::Text {
+                plain: plain_text.to_string(),
+                rtf: None,
+                html: None,
+            },
+            settings,
+        )
+        .map_err(|reason| format!("远端同步记录超出本地限制: {}", reason.message_zh()))?;
+
+        // 1. Exact content_hash match (fast path for pure text/link items).
+        if let Some((id, hash)) = self
+            .conn
+            .query_row(
+                "SELECT id, content_hash FROM items WHERE content_hash = ?1",
+                params![prepared.content_hash],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(|err| format!("远端合并哈希查询失败: {err}"))?
+        {
+            if pinned {
+                let updated = self
+                    .conn
+                    .execute(
+                        "UPDATE items SET pinned = 1 WHERE id = ?1 AND pinned = 0",
+                        params![id],
+                    )
+                    .map_err(|err| format!("远端合并置顶已有记录失败: {err}"))?;
+                if updated > 0 {
+                    self.revision = self.revision.saturating_add(1);
+                }
+            }
+            return Ok(RemotePinApplyResult {
+                local_id: id,
+                content_hash: hash,
+                reused_existing: true,
+            });
+        }
+
+        // 2. Plain-text equality match against local rich-text/sourced items so we preserve
+        // local RTF/HTML and source metadata instead of duplicating or overwriting them.
+        if let Some(ref inline_prefix) = prepared.plain_text {
+            type CandRow = (i64, String, Option<String>, Option<String>);
+            let cands: Vec<CandRow> = {
+                let mut stmt = self
+                    .conn
+                    .prepare(
+                        "SELECT id, content_hash, plain_text, text_blob
+                         FROM items
+                         WHERE kind IN ('text', 'link') AND plain_text = ?1
+                         ORDER BY pinned DESC, last_used_at_ms DESC
+                         LIMIT 32",
+                    )
+                    .map_err(|err| format!("远端合并正文查重失败: {err}"))?;
+                let collected = stmt
+                    .query_map(params![inline_prefix], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                    })
+                    .map_err(|err| format!("读取远端查重候选失败: {err}"))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|err| format!("解析远端查重候选失败: {err}"))?;
+                collected
+            };
+            for (id, hash, stored_plain, stored_blob) in cands {
+                let matches_full = if let Some(ref rel) = stored_blob {
+                    blobs
+                        .read_blob(rel)
+                        .ok()
+                        .is_some_and(|raw| raw.as_slice() == plain_text.as_bytes())
+                } else {
+                    stored_plain.as_deref() == Some(plain_text)
+                };
+                if matches_full {
+                    if pinned {
+                        let updated = self
+                            .conn
+                            .execute(
+                                "UPDATE items SET pinned = 1 WHERE id = ?1 AND pinned = 0",
+                                params![id],
+                            )
+                            .map_err(|err| format!("远端合并置顶富文本记录失败: {err}"))?;
+                        if updated > 0 {
+                            self.revision = self.revision.saturating_add(1);
+                        }
+                    }
+                    return Ok(RemotePinApplyResult {
+                        local_id: id,
+                        content_hash: hash,
+                        reused_existing: true,
+                    });
+                }
+            }
+        }
+
+        // 3. Enforce local disk quota before inserting a new remote item.
+        let (tracked_blobs, tracked_thumbs) = self.tracked_storage_bytes()?;
+        let projected_disk = tracked_blobs
+            .saturating_add(tracked_thumbs)
+            .saturating_add(prepared.blob_disk_bytes)
+            .saturating_add(self.db_bytes());
+        let max_disk_bytes = settings.max_disk_bytes();
+        if projected_disk > max_disk_bytes {
+            return Err("本地磁盘空间配额已满，远端同步记录暂待处理".to_string());
+        }
+
+        // 4. Insert fresh synced item (no source metadata).
+        let text_ref = match prepared.text_bytes {
+            Some(ref bytes) => {
+                let rel = format!("{}.txt", prepared.content_hash);
+                blobs.write_blob(&rel, bytes)?;
+                Some(rel)
+            }
+            None => None,
+        };
+
+        let pinned_i64 = if pinned { 1i64 } else { 0i64 };
+        let tx_res: Result<i64, String> = (|| {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|err| format!("开启远端写入事务失败: {err}"))?;
+            tx.execute(
+                "INSERT INTO items (
+                    kind, content_hash, title, subtitle, plain_text,
+                    text_blob, rtf_blob, html_blob, image_blob, thumb_blob, file_paths_json,
+                    source_name, source_bundle_id, pinned, byte_size,
+                    width, height, file_count, has_rich_format,
+                    created_at_ms, last_used_at_ms,
+                    blob_disk_bytes, thumb_disk_bytes
+                ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5,
+                    ?6, NULL, NULL, NULL, NULL, NULL,
+                    NULL, NULL, ?7, ?8,
+                    NULL, NULL, 0, 0,
+                    ?9, ?9,
+                    ?10, 0
+                )",
+                params![
+                    prepared.kind.as_str(),
+                    prepared.content_hash,
+                    prepared.title,
+                    prepared.subtitle,
+                    prepared.plain_text,
+                    text_ref,
+                    pinned_i64,
+                    i64_from_u64(prepared.byte_size),
+                    created_at_ms,
+                    i64_from_u64(prepared.blob_disk_bytes),
+                ],
+            )
+            .map_err(|err| format!("插入远端同步记录失败: {err}"))?;
+            let id = tx.last_insert_rowid();
+            tx.commit()
+                .map_err(|err| format!("提交远端写入事务失败: {err}"))?;
+            Ok(id)
+        })();
+
+        match tx_res {
+            Ok(id) => {
+                self.revision = self.revision.saturating_add(1);
+                Ok(RemotePinApplyResult {
+                    local_id: id,
+                    content_hash: prepared.content_hash,
+                    reused_existing: false,
+                })
+            }
+            Err(err) => {
+                if let Some(ref rel) = text_ref {
+                    let _ = blobs.delete_blob(rel);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    pub fn apply_remote_image(
+        &mut self,
+        payload: RemoteImagePayload,
+        settings: &AppSettings,
+        blobs: &BlobStore,
+    ) -> Result<RemotePinApplyResult, String> {
+        let RemoteImagePayload {
+            png_bytes,
+            width,
+            height,
+            created_at_ms,
+            pinned,
+        } = payload;
+        let prepared = prepare_item(
+            CapturePayload::Image {
+                png: png_bytes,
+                thumb_png: None,
+                width,
+                height,
+            },
+            settings,
+        )
+        .map_err(|reason| format!("远端同步图片超出本地限制: {}", reason.message_zh()))?;
+
+        if let Some((id, hash)) = self
+            .conn
+            .query_row(
+                "SELECT id, content_hash FROM items WHERE content_hash = ?1",
+                params![prepared.content_hash],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(|err| format!("远端图片查重失败: {err}"))?
+        {
+            if pinned {
+                let updated = self
+                    .conn
+                    .execute(
+                        "UPDATE items SET pinned = 1 WHERE id = ?1 AND pinned = 0",
+                        params![id],
+                    )
+                    .map_err(|err| format!("远端图片更新置顶失败: {err}"))?;
+                if updated > 0 {
+                    self.revision = self.revision.saturating_add(1);
+                }
+            }
+            return Ok(RemotePinApplyResult {
+                local_id: id,
+                content_hash: hash,
+                reused_existing: true,
+            });
+        }
+
+        let (tracked_blobs, tracked_thumbs) = self.tracked_storage_bytes()?;
+        let projected_disk = tracked_blobs
+            .saturating_add(tracked_thumbs)
+            .saturating_add(prepared.blob_disk_bytes)
+            .saturating_add(self.db_bytes());
+        if projected_disk > settings.max_disk_bytes() {
+            return Err("本地磁盘空间配额已满，远端图片暂待处理".to_string());
+        }
+
+        let image_ref = match prepared.image_bytes {
+            Some(ref bytes) => {
+                let rel = format!("{}.png", prepared.content_hash);
+                blobs.write_blob(&rel, bytes)?;
+                Some(rel)
+            }
+            None => return Err("远端图片内容为空".to_string()),
+        };
+
+        let pinned_i64 = if pinned { 1i64 } else { 0i64 };
+        let tx_res: Result<i64, String> = (|| {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|err| format!("开启远端图片写入事务失败: {err}"))?;
+            tx.execute(
+                "INSERT INTO items (
+                    kind, content_hash, title, subtitle, plain_text,
+                    text_blob, rtf_blob, html_blob, image_blob, thumb_blob, file_paths_json,
+                    source_name, source_bundle_id, pinned, byte_size,
+                    width, height, file_count, has_rich_format,
+                    created_at_ms, last_used_at_ms,
+                    blob_disk_bytes, thumb_disk_bytes
+                ) VALUES (
+                    'image', ?1, ?2, ?3, NULL,
+                    NULL, NULL, NULL, ?4, NULL, NULL,
+                    NULL, NULL, ?5, ?6,
+                    ?7, ?8, 0, 0,
+                    ?9, ?9,
+                    ?10, 0
+                )",
+                params![
+                    prepared.content_hash,
+                    prepared.title,
+                    prepared.subtitle,
+                    image_ref,
+                    pinned_i64,
+                    i64_from_u64(prepared.byte_size),
+                    prepared.width.map(|v| v as i64),
+                    prepared.height.map(|v| v as i64),
+                    created_at_ms,
+                    i64_from_u64(prepared.blob_disk_bytes),
+                ],
+            )
+            .map_err(|err| format!("插入远端图片失败: {err}"))?;
+            let id = tx.last_insert_rowid();
+            tx.commit()
+                .map_err(|err| format!("提交远端图片事务失败: {err}"))?;
+            Ok(id)
+        })();
+
+        match tx_res {
+            Ok(id) => {
+                self.revision = self.revision.saturating_add(1);
+                Ok(RemotePinApplyResult {
+                    local_id: id,
+                    content_hash: prepared.content_hash,
+                    reused_existing: false,
+                })
+            }
+            Err(err) => {
+                if let Some(ref rel) = image_ref {
+                    let _ = blobs.delete_blob(rel);
+                }
+                Err(err)
+            }
+        }
+    }
+}
+
+/// Lightweight projection of a locally pinned or recent text/link item for sync.
+#[derive(Debug, Clone)]
+pub struct PinnedTextRecord {
+    pub id: i64,
+    pub kind: ItemKind,
+    pub content_hash: String,
+    pub plain_text: String,
+    pub created_at_ms: i64,
+    pub last_used_at_ms: i64,
+}
+
+/// Lightweight metadata projection of a local image item eligible for sync.
+#[derive(Debug, Clone)]
+pub struct ImageSyncRecord {
+    pub id: i64,
+    pub content_hash: String,
+    pub width: u32,
+    pub height: u32,
+    pub pinned: bool,
+    pub byte_size: usize,
+    pub created_at_ms: i64,
+    pub last_used_at_ms: i64,
+}
+
+/// Payload for inserting or deduplicating a remote synced PNG image.
+#[derive(Debug, Clone)]
+pub struct RemoteImagePayload {
+    pub png_bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub created_at_ms: i64,
+    pub pinned: bool,
 }
 
 struct EvictionPlan {
@@ -1171,15 +1864,19 @@ fn plan_evictions(
     adding_one_item: bool,
 ) -> Result<EvictionPlan, String> {
     let expiry_cutoff = now_ms.saturating_sub(i64::from(retention_days).saturating_mul(MS_PER_DAY));
-    let (unpinned_count_raw, min_ts): (i64, Option<i64>) = conn
-        .query_row(
-            "SELECT COUNT(*), MIN(last_used_at_ms) FROM items WHERE pinned = 0",
+    let unpinned_count = read_unpinned_count(conn)?;
+    let min_ts: Option<i64> = if unpinned_count == 0 {
+        None
+    } else {
+        conn.query_row(
+            "SELECT last_used_at_ms FROM items WHERE pinned = 0 ORDER BY last_used_at_ms ASC, id ASC LIMIT 1",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| row.get(0),
         )
-        .map_err(|err| format!("检查淘汰快速路径失败: {err}"))?;
+        .optional()
+        .map_err(|err| format!("检查最早非置顶时间失败: {err}"))?
+    };
 
-    let unpinned_count = unpinned_count_raw.max(0) as usize;
     let mut projected_unpinned = unpinned_count.saturating_add(usize::from(adding_one_item));
     let mut remaining_disk_bytes = current_disk_bytes;
     let has_expired = min_ts.is_some_and(|ts| ts < expiry_cutoff);
@@ -1196,36 +1893,60 @@ fn plan_evictions(
         });
     }
 
-    // Stream oldest unpinned rows in bounded batches using `idx_items_unpinned_evict`.
+    // Stream oldest unpinned rows in bounded keyset batches using `idx_items_unpinned_evict`
+    // (O(K) indexed scan instead of O(N^2) OFFSET pagination).
     const BATCH_SIZE: i64 = 512;
     let mut to_evict = Vec::new();
-    let mut offset: i64 = 0;
+    let mut cursor: Option<(i64, i64)> = None;
 
-    let mut stmt = conn
+    let mut first_stmt = conn
         .prepare(
             "SELECT id, text_blob, rtf_blob, html_blob, image_blob, thumb_blob,
                     blob_disk_bytes, thumb_disk_bytes, last_used_at_ms
              FROM items
              WHERE pinned = 0
              ORDER BY last_used_at_ms ASC, id ASC
-             LIMIT ?1 OFFSET ?2",
+             LIMIT ?1",
         )
-        .map_err(|err| format!("准备分批淘汰查询失败: {err}"))?;
+        .map_err(|err| format!("准备首页淘汰查询失败: {err}"))?;
+
+    let mut next_stmt = conn
+        .prepare(
+            "SELECT id, text_blob, rtf_blob, html_blob, image_blob, thumb_blob,
+                    blob_disk_bytes, thumb_disk_bytes, last_used_at_ms
+             FROM items
+             WHERE pinned = 0
+               AND (last_used_at_ms > ?1 OR (last_used_at_ms = ?1 AND id > ?2))
+             ORDER BY last_used_at_ms ASC, id ASC
+             LIMIT ?3",
+        )
+        .map_err(|err| format!("准备游标淘汰查询失败: {err}"))?;
 
     loop {
-        let batch: Vec<(BlobRefs, i64)> = stmt
-            .query_map(params![BATCH_SIZE, offset], |row| {
-                Ok((map_blob_refs(row)?, row.get::<_, i64>(8)?))
-            })
-            .map_err(|err| format!("执行分批淘汰查询失败: {err}"))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|err| format!("读取淘汰批次失败: {err}"))?;
+        let batch: Vec<(BlobRefs, i64)> = match cursor {
+            None => first_stmt
+                .query_map(params![BATCH_SIZE], |row| {
+                    Ok((map_blob_refs(row)?, row.get::<_, i64>(8)?))
+                })
+                .map_err(|err| format!("执行首页淘汰查询失败: {err}"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|err| format!("读取首页淘汰批次失败: {err}"))?,
+            Some((last_ts, last_id)) => next_stmt
+                .query_map(params![last_ts, last_id, BATCH_SIZE], |row| {
+                    Ok((map_blob_refs(row)?, row.get::<_, i64>(8)?))
+                })
+                .map_err(|err| format!("执行游标淘汰查询失败: {err}"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|err| format!("读取游标淘汰批次失败: {err}"))?,
+        };
 
         if batch.is_empty() {
             break;
         }
         let batch_len = batch.len() as i64;
-        offset = offset.saturating_add(batch_len);
+        if let Some((last_refs, last_ts)) = batch.last() {
+            cursor = Some((*last_ts, last_refs.id));
+        }
 
         let mut stopped_early = false;
         for (refs, last_used_at_ms) in batch {
@@ -1422,7 +2143,7 @@ fn prepare_item(
     }
 }
 
-fn migrate_disk_byte_columns(conn: &Connection, blobs: &BlobStore) -> Result<(), String> {
+fn migrate_disk_byte_columns(conn: &mut Connection, blobs: &BlobStore) -> Result<bool, String> {
     let mut stmt = conn
         .prepare("PRAGMA table_info(items)")
         .map_err(|err| format!("读取表结构失败: {err}"))?;
@@ -1433,30 +2154,48 @@ fn migrate_disk_byte_columns(conn: &Connection, blobs: &BlobStore) -> Result<(),
         .map_err(|err| format!("解析表列信息失败: {err}"))?;
     drop(stmt);
 
-    if !cols.contains("text_blob") {
-        conn.execute("ALTER TABLE items ADD COLUMN text_blob TEXT", [])
+    let need_text_blob = !cols.contains("text_blob");
+    let need_blob_bytes = !cols.contains("blob_disk_bytes");
+    let need_thumb_bytes = !cols.contains("thumb_disk_bytes");
+    let migrated = need_blob_bytes || need_thumb_bytes;
+
+    if !need_text_blob && !migrated {
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_items_unpinned_evict ON items(pinned, last_used_at_ms ASC, id ASC)",
+            [],
+        )
+        .map_err(|err| format!("创建淘汰索引失败: {err}"))?;
+        return Ok(false);
+    }
+
+    // Perform ALTER TABLE + disk byte backfill inside one atomic transaction so any failure
+    // rolls back cleanly and retries on next startup instead of leaving zeroed disk columns.
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| format!("开启列迁移事务失败: {err}"))?;
+
+    if need_text_blob {
+        tx.execute("ALTER TABLE items ADD COLUMN text_blob TEXT", [])
             .map_err(|err| format!("迁移添加 text_blob 列失败: {err}"))?;
     }
-    let _ = conn.execute(
+    tx.execute(
         "CREATE INDEX IF NOT EXISTS idx_items_unpinned_evict ON items(pinned, last_used_at_ms ASC, id ASC)",
         [],
-    );
-    let mut migrated = false;
-    if !cols.contains("blob_disk_bytes") {
-        conn.execute(
+    )
+    .map_err(|err| format!("创建淘汰索引失败: {err}"))?;
+    if need_blob_bytes {
+        tx.execute(
             "ALTER TABLE items ADD COLUMN blob_disk_bytes INTEGER NOT NULL DEFAULT 0",
             [],
         )
         .map_err(|err| format!("迁移添加 blob_disk_bytes 列失败: {err}"))?;
-        migrated = true;
     }
-    if !cols.contains("thumb_disk_bytes") {
-        conn.execute(
+    if need_thumb_bytes {
+        tx.execute(
             "ALTER TABLE items ADD COLUMN thumb_disk_bytes INTEGER NOT NULL DEFAULT 0",
             [],
         )
         .map_err(|err| format!("迁移添加 thumb_disk_bytes 列失败: {err}"))?;
-        migrated = true;
     }
 
     if migrated {
@@ -1469,7 +2208,7 @@ fn migrate_disk_byte_columns(conn: &Connection, blobs: &BlobStore) -> Result<(),
             Option<String>,
         );
         let rows: Vec<RowInfo> = {
-            let mut q = conn
+            let mut q = tx
                 .prepare(
                     "SELECT id, text_blob, rtf_blob, html_blob, image_blob, thumb_blob FROM items",
                 )
@@ -1507,18 +2246,102 @@ fn migrate_disk_byte_columns(conn: &Connection, blobs: &BlobStore) -> Result<(),
             let t = thumb
                 .as_deref()
                 .map_or(0u64, |rel| blobs.thumb_file_bytes(rel));
-            let _ = conn.execute(
+            tx.execute(
                 "UPDATE items SET blob_disk_bytes = ?1, thumb_disk_bytes = ?2 WHERE id = ?3",
                 params![i64_from_u64(b), i64_from_u64(t), id],
-            );
+            )
+            .map_err(|err| format!("迁移回填磁盘占用失败 (id={id}): {err}"))?;
         }
     }
+    tx.commit()
+        .map_err(|err| format!("提交列迁移事务失败: {err}"))?;
+    Ok(migrated)
+}
+
+fn read_unpinned_count(conn: &Connection) -> Result<usize, String> {
+    let count: i64 = conn
+        .query_row(
+            "SELECT unpinned_count FROM storage_meta WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|err| format!("读取非置顶计数账本失败: {err}"))?;
+    Ok(count.max(0) as usize)
+}
+
+/// Ensures the single-row O(1) `storage_meta` ledger and its atomic triggers exist and match
+/// `items`. Only performs a one-time reconciliation when initializing or recovering.
+fn ensure_storage_meta(conn: &mut Connection, force_reconcile: bool) -> Result<(), String> {
+    let meta_row: Option<(i64, i64, i64, i64, i64)> = conn
+        .query_row(
+            "SELECT unpinned_count, pinned_count, total_blob_bytes, total_thumb_bytes, meta_version
+             FROM storage_meta WHERE id = 1",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|err| format!("检查统计账本失败: {err}"))?;
+
+    let trigger_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'trigger' AND name IN ('items_meta_ai', 'items_meta_ad', 'items_meta_au')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+
+    let needs_reconcile = force_reconcile
+        || trigger_count < 3
+        || match meta_row {
+            None => true,
+            Some((u, p, b, t, ver)) => u < 0 || p < 0 || b < 0 || t < 0 || ver != 1,
+        };
+
+    if !needs_reconcile {
+        return Ok(());
+    }
+
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| format!("开启统计账本初始化事务失败: {err}"))?;
+    tx.execute_batch(STORAGE_META_TRIGGERS_SQL)
+        .map_err(|err| format!("创建统计账本触发器失败: {err}"))?;
+    let (unpinned, pinned, blobs_total, thumbs_total): (i64, i64, i64, i64) = tx
+        .query_row(
+            "SELECT
+                COALESCE(SUM(CASE WHEN pinned = 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN pinned != 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(blob_disk_bytes), 0),
+                COALESCE(SUM(thumb_disk_bytes), 0)
+             FROM items",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .map_err(|err| format!("对账统计账本失败: {err}"))?;
+    tx.execute(
+        "INSERT OR REPLACE INTO storage_meta (id, unpinned_count, pinned_count, total_blob_bytes, total_thumb_bytes, meta_version)
+         VALUES (1, ?1, ?2, ?3, ?4, 1)",
+        params![unpinned.max(0), pinned.max(0), blobs_total.max(0), thumbs_total.max(0)],
+    )
+    .map_err(|err| format!("写入统计账本失败: {err}"))?;
+    tx.commit()
+        .map_err(|err| format!("提交统计账本初始化事务失败: {err}"))?;
     Ok(())
 }
 
 /// Ensures `items_fts` uses the bounded standalone trigram schema (`SUBSTR(..., 1, 65536)`),
-/// transparently migrating legacy unbounded `content='items'` FTS5 databases on startup.
-fn ensure_bounded_fts(conn: &Connection) -> bool {
+/// transparently migrating legacy unbounded `content='items'` FTS5 databases inside one atomic
+/// transaction and self-healing any empty index left behind by an interrupted prior migration.
+fn ensure_bounded_fts(conn: &mut Connection) -> bool {
     let fts_sql: Option<String> = conn
         .query_row(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'items_fts'",
@@ -1538,49 +2361,78 @@ fn ensure_bounded_fts(conn: &Connection) -> bool {
         .ok()
         .flatten();
 
-    let is_current = fts_sql
+    let schema_current = fts_sql
         .as_deref()
         .is_some_and(|s| !s.contains("content='items'"))
         && trigger_sql
             .as_deref()
             .is_some_and(|s| s.contains("SUBSTR("));
 
-    if is_current {
-        return true;
+    let total_items: i64 = conn
+        .query_row(
+            "SELECT unpinned_count + pinned_count FROM storage_meta WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|_| {
+            conn.query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0))
+                .unwrap_or(0)
+        });
+    let has_items = total_items > 0;
+
+    if schema_current {
+        if !has_items {
+            return true;
+        }
+        let fts_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM items_fts", [], |r| r.get(0))
+            .unwrap_or(-1);
+        if fts_rows == total_items {
+            return true;
+        }
+        // Self-heal: schema looks current, but `items_fts` is empty or missing rows (partial corruption).
     }
 
     let had_old = fts_sql.is_some();
-    if had_old {
-        let _ = conn.execute_batch(
+    let rebuild_res: Result<(), String> = (|| {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("开启 FTS 迁移事务失败: {e}"))?;
+        tx.execute_batch(
             "DROP TRIGGER IF EXISTS items_ai;
              DROP TRIGGER IF EXISTS items_ad;
              DROP TRIGGER IF EXISTS items_au;
              DROP TABLE IF EXISTS items_fts;",
-        );
-    }
+        )
+        .map_err(|e| format!("清理旧 FTS 结构失败: {e}"))?;
+        tx.execute_batch(FTS_SQL)
+            .map_err(|e| format!("重建 FTS 结构失败: {e}"))?;
+        if has_items {
+            tx.execute(
+                "INSERT INTO items_fts(rowid, title, subtitle, plain_text, file_paths_json, source_name)
+                 SELECT id,
+                        title,
+                        subtitle,
+                        SUBSTR(COALESCE(plain_text, ''), 1, 65536),
+                        SUBSTR(COALESCE(file_paths_json, ''), 1, 16384),
+                        COALESCE(source_name, '')
+                 FROM items",
+                [],
+            )
+            .map_err(|e| format!("回填 FTS 索引失败: {e}"))?;
+        }
+        tx.commit()
+            .map_err(|e| format!("提交 FTS 迁移事务失败: {e}"))?;
+        Ok(())
+    })();
 
-    if conn.execute_batch(FTS_SQL).is_err() {
+    if let Err(err) = rebuild_res {
+        eprintln!("[cliply] FTS5 migration failed (falling back to LIKE search): {err}");
         return false;
     }
 
-    let existing_rows: i64 = conn
-        .query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))
-        .unwrap_or(0);
-    if existing_rows > 0 {
-        let _ = conn.execute(
-            "INSERT INTO items_fts(rowid, title, subtitle, plain_text, file_paths_json, source_name)
-             SELECT id,
-                    title,
-                    subtitle,
-                    SUBSTR(COALESCE(plain_text, ''), 1, 65536),
-                    SUBSTR(COALESCE(file_paths_json, ''), 1, 16384),
-                    COALESCE(source_name, '')
-             FROM items",
-            [],
-        );
-        if had_old {
-            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;");
-        }
+    if had_old && has_items {
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;");
     }
     true
 }
