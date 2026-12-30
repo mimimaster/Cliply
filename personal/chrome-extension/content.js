@@ -1,6 +1,56 @@
 (() => {
   const MAX_BYTES = 20 * 1024 * 1024;
   let lastMedia = null;
+  let toastTimer = null;
+
+  const HOST = (window.location && window.location.hostname || "").toLowerCase();
+  const IS_X_SITE =
+    HOST === "x.com" ||
+    HOST.endsWith(".x.com") ||
+    HOST === "twitter.com" ||
+    HOST.endsWith(".twitter.com");
+
+  function showToast(text, isError = false) {
+    try {
+      const root = document.body || document.documentElement;
+      if (!root) return;
+      let el = document.getElementById("__cliply_sticker_toast__");
+      if (!el) {
+        el = document.createElement("div");
+        el.id = "__cliply_sticker_toast__";
+        Object.assign(el.style, {
+          position: "fixed",
+          top: "18px",
+          right: "18px",
+          zIndex: "2147483647",
+          padding: "10px 14px",
+          borderRadius: "10px",
+          fontSize: "13px",
+          fontWeight: "500",
+          lineHeight: "1.4",
+          fontFamily: "-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif",
+          color: "#fff",
+          boxShadow: "0 8px 24px rgba(0, 0, 0, 0.28)",
+          pointerEvents: "none",
+          transition: "opacity 0.2s ease",
+          maxWidth: "340px",
+          wordBreak: "break-word",
+        });
+        root.appendChild(el);
+      }
+      el.style.background = isError
+        ? "rgba(185, 28, 28, 0.94)"
+        : "rgba(24, 24, 27, 0.92)";
+      el.textContent = text;
+      el.style.opacity = "1";
+      if (toastTimer) clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => {
+        if (el) el.style.opacity = "0";
+      }, isError ? 4200 : 2600);
+    } catch (_) {
+      // ignore toast errors on restricted pages
+    }
+  }
 
   function resolveUrl(raw) {
     if (!raw || typeof raw !== "string") {
@@ -70,17 +120,17 @@
       rect &&
       rect.width >= 20 &&
       rect.height >= 20 &&
-      x >= rect.left - 2 &&
-      x <= rect.right + 2 &&
-      y >= rect.top - 2 &&
-      y <= rect.bottom + 2
+      x >= rect.left - 4 &&
+      x <= rect.right + 4 &&
+      y >= rect.top - 4 &&
+      y <= rect.bottom + 4
     );
   }
 
   function findMediaAtPoint(target, x, y) {
     const stack = document.elementsFromPoint ? document.elementsFromPoint(x, y) : [];
 
-    // 1. Direct <video> in hit stack (pierces X/Twitter transparent overlay divs).
+    // 1. Direct <video> in hit stack (pierces transparent overlay divs).
     for (const el of stack) {
       if (el.tagName === "VIDEO") {
         const url = extractVideoUrl(el);
@@ -90,21 +140,15 @@
       }
     }
 
-    // 2. Sibling/descendant <video> inside nearby ancestor container covering (x, y).
-    let cur = target;
-    for (let depth = 0; depth < 8 && cur && cur !== document.body; depth++) {
-      if (cur.querySelectorAll) {
-        const videos = cur.querySelectorAll("video");
-        for (const v of videos) {
-          if (pointInRect(v.getBoundingClientRect(), x, y)) {
-            const url = extractVideoUrl(v);
-            if (url) {
-              return { url, kind: "video", poster: resolveUrl(v.poster || "") };
-            }
-          }
+    // 2. Hit-test ALL <video> elements in document (immune to deep React wrapper nesting on X).
+    const allVideos = document.querySelectorAll("video");
+    for (const v of allVideos) {
+      if (pointInRect(v.getBoundingClientRect(), x, y)) {
+        const url = extractVideoUrl(v);
+        if (url) {
+          return { url, kind: "video", poster: resolveUrl(v.poster || "") };
         }
       }
-      cur = cur.parentElement;
     }
 
     // 3. Direct <img> in hit stack.
@@ -118,8 +162,8 @@
     }
 
     // 4. Sibling/descendant <img> under overlay covering (x, y).
-    cur = target;
-    for (let depth = 0; depth < 6 && cur && cur !== document.body; depth++) {
+    let cur = target;
+    for (let depth = 0; depth < 12 && cur && cur !== document.body; depth++) {
       if (cur.querySelectorAll) {
         const imgs = cur.querySelectorAll("img");
         for (const img of imgs) {
@@ -145,11 +189,16 @@
     return null;
   }
 
-  document.addEventListener(
+  // Register on `window` in capture phase at document_start so we run BEFORE X/Twitter's React
+  // contextmenu hijack that calls preventDefault() and hides Chrome's native context menu.
+  window.addEventListener(
     "contextmenu",
     (e) => {
       const hit = findMediaAtPoint(e.target, e.clientX, e.clientY);
       lastMedia = hit ? { ...hit, ts: Date.now() } : null;
+      if (IS_X_SITE && hit && hit.kind === "video") {
+        e.stopImmediatePropagation();
+      }
     },
     true
   );
@@ -167,6 +216,11 @@
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (!msg || typeof msg !== "object") {
+      return false;
+    }
+    if (msg.type === "cliply_toast") {
+      showToast(msg.text || "", Boolean(msg.isError));
+      sendResponse({ ok: true });
       return false;
     }
     if (msg.type === "cliply_get_last_media") {
@@ -197,7 +251,7 @@
           if (typeof msg.url === "string" && msg.url.startsWith("blob:")) {
             sendResponse({
               ok: false,
-              error: "该视频是分段流媒体（MSE），暂不支持直接抓取；普通 GIF 动图和图片可直接右键保存",
+              error: "该视频是分段流媒体（MSE），暂不支持直接抓取；普通推特 GIF 和图片可直接右键保存",
             });
           } else {
             sendResponse({ ok: false, error: message });

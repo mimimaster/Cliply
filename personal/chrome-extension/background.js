@@ -101,6 +101,32 @@ function sendTabMessage(tabId, frameId, payload) {
   });
 }
 
+function feedback(tabId, frameId, title, message, isError = false) {
+  sendTabMessage(tabId, frameId, {
+    type: "cliply_toast",
+    text: `${title}：${message}`,
+    isError,
+  });
+  notify(title, message);
+}
+
+async function fetchUrlAsBase64Direct(url, withCredentials) {
+  const resp = await fetch(url, {
+    credentials: withCredentials ? "include" : "omit",
+  });
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status}`);
+  }
+  const buf = await resp.arrayBuffer();
+  if (!buf || buf.byteLength === 0) {
+    throw new Error("媒体内容为空");
+  }
+  if (buf.byteLength > MAX_BYTES) {
+    throw new Error("媒体超过 20 MB 上限");
+  }
+  return arrayBufferToBase64(buf);
+}
+
 async function fetchMediaBase64(url, tabId, frameId) {
   if (url.startsWith("data:")) {
     const comma = url.indexOf(",");
@@ -127,30 +153,23 @@ async function fetchMediaBase64(url, tabId, frameId) {
   }
 
   try {
-    const resp = await fetch(url, { credentials: "include" });
-    if (!resp.ok) {
-      throw new Error(`HTTP ${resp.status}`);
+    return await fetchUrlAsBase64Direct(url, true);
+  } catch (credErr) {
+    try {
+      return await fetchUrlAsBase64Direct(url, false);
+    } catch (_) {
+      // Fallback to in-page fetch for sites with strict Referer/Origin anti-hotlinking.
+      const pageResp = await sendTabMessage(tabId, frameId, {
+        type: "cliply_fetch_in_page",
+        url,
+      });
+      if (pageResp.ok && pageResp.data_b64) {
+        return pageResp.data_b64;
+      }
+      throw new Error(
+        `下载媒体失败（${String(credErr && credErr.message ? credErr.message : credErr)}）`
+      );
     }
-    const buf = await resp.arrayBuffer();
-    if (!buf || buf.byteLength === 0) {
-      throw new Error("媒体内容为空");
-    }
-    if (buf.byteLength > MAX_BYTES) {
-      throw new Error("媒体超过 20 MB 上限");
-    }
-    return arrayBufferToBase64(buf);
-  } catch (bgErr) {
-    // Fallback to in-page fetch for sites with strict Referer/Origin anti-hotlinking.
-    const pageResp = await sendTabMessage(tabId, frameId, {
-      type: "cliply_fetch_in_page",
-      url,
-    });
-    if (pageResp.ok && pageResp.data_b64) {
-      return pageResp.data_b64;
-    }
-    throw new Error(
-      `下载媒体失败（${String(bgErr && bgErr.message ? bgErr.message : bgErr)}）`
-    );
   }
 }
 
@@ -181,11 +200,25 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 
     if (!targetUrl) {
       if (probe && probe.unreachable) {
-        notify("请先刷新当前网页", "扩展刚更新，刷新此页面后即可直接右键收藏 GIF 动图");
+        feedback(
+          tabId,
+          frameId,
+          "请先刷新当前网页",
+          "扩展刚更新，刷新此页面后即可直接右键收藏 GIF 动图",
+          true
+        );
       } else {
-        notify("未检测到图片或 GIF", "请在图片或 GIF 动图上右键点击");
+        feedback(tabId, frameId, "未检测到图片或 GIF", "请在图片或 GIF 动图上右键点击", true);
       }
       return;
+    }
+
+    if (isVideo) {
+      sendTabMessage(tabId, frameId, {
+        type: "cliply_toast",
+        text: "正在下载并转为 GIF 动图…",
+        isError: false,
+      });
     }
 
     const dataB64 = await fetchMediaBase64(targetUrl, tabId, frameId);
@@ -200,29 +233,41 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
       },
       (resp) => {
         if (chrome.runtime.lastError) {
-          notify(
+          feedback(
+            tabId,
+            frameId,
             "Cliply 表情包连接失败",
-            chrome.runtime.lastError.message || "请先运行本地安装脚本注册 Native Host"
+            chrome.runtime.lastError.message || "请先运行本地安装脚本注册 Native Host",
+            true
           );
           return;
         }
         if (!resp || !resp.ok) {
-          notify("添加表情失败", (resp && resp.error) || "未知错误");
+          feedback(tabId, frameId, "添加表情失败", (resp && resp.error) || "未知错误", true);
           return;
         }
         const fmt = resp.format === "gif" ? "GIF 动图" : "PNG 图片";
         const suffix = isVideo ? "（已自动转为真 GIF）" : "";
         if (resp.status === "added") {
-          notify(
+          feedback(
+            tabId,
+            frameId,
             "已加入 Cliply 表情包",
-            `收藏成功（${fmt}）${suffix}，按 ⌘⇧E 随时呼出贴图`
+            `收藏成功（${fmt}）${suffix}，按 ⌘⇧E 随时呼出贴图`,
+            false
           );
         } else {
-          notify("已在 Cliply 表情包中", `这张${fmt}之前已经收藏过啦`);
+          feedback(tabId, frameId, "已在 Cliply 表情包中", `这张${fmt}之前已经收藏过啦`, false);
         }
       }
     );
   } catch (err) {
-    notify("收藏表情失败", String(err && err.message ? err.message : err));
+    feedback(
+      tabId,
+      frameId,
+      "收藏表情失败",
+      String(err && err.message ? err.message : err),
+      true
+    );
   }
 });
