@@ -161,21 +161,25 @@
       }
     }
 
-    // 4. Sibling/descendant <img> under overlay covering (x, y).
-    let cur = target;
-    for (let depth = 0; depth < 12 && cur && cur !== document.body; depth++) {
-      if (cur.querySelectorAll) {
-        const imgs = cur.querySelectorAll("img");
-        for (const img of imgs) {
-          if (pointInRect(img.getBoundingClientRect(), x, y)) {
-            const url = extractImageUrl(img);
-            if (url) {
-              return { url, kind: "image" };
-            }
+    // 4. Hit-test visible <img> elements covering (x, y) (immune to deep React wrapper nesting).
+    const allImgs = document.querySelectorAll("img");
+    let bestImg = null;
+    let bestArea = Infinity;
+    for (const img of allImgs) {
+      const rect = img.getBoundingClientRect();
+      if (pointInRect(rect, x, y)) {
+        const url = extractImageUrl(img);
+        if (url) {
+          const area = rect.width * rect.height;
+          if (area < bestArea) {
+            bestArea = area;
+            bestImg = url;
           }
         }
       }
-      cur = cur.parentElement;
+    }
+    if (bestImg) {
+      return { url: bestImg, kind: "image" };
     }
 
     // 5. CSS background-image fallback.
@@ -196,7 +200,7 @@
     (e) => {
       const hit = findMediaAtPoint(e.target, e.clientX, e.clientY);
       lastMedia = hit ? { ...hit, ts: Date.now() } : null;
-      if (IS_X_SITE && hit && hit.kind === "video") {
+      if (IS_X_SITE && hit) {
         e.stopImmediatePropagation();
       }
     },
