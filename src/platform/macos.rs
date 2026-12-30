@@ -135,6 +135,12 @@ extern "C" {
         enable_glass: c_int,
         corner_radius: f64,
     );
+    fn cliply_install_sticker_esc_dismiss(
+        ns_view_ptr: *mut c_void,
+        cb: extern "C" fn(*mut c_void),
+        ctx: *mut c_void,
+    );
+    fn cliply_uninstall_sticker_esc_dismiss();
 }
 
 pub fn disable_autofill() {
@@ -259,6 +265,54 @@ pub fn set_window_appearance(handle: RawWindowHandle, theme_mode: ThemeMode) {
     unsafe {
         cliply_set_window_appearance(appkit.ns_view.as_ptr(), theme_mode_code(theme_mode));
     }
+}
+
+struct StickerEscCtx {
+    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    waker: cpui::Waker,
+}
+
+static STICKER_ESC_CTX: std::sync::Mutex<Option<Box<StickerEscCtx>>> = std::sync::Mutex::new(None);
+
+extern "C" fn on_sticker_esc_key(raw_ctx: *mut c_void) {
+    if raw_ctx.is_null() {
+        return;
+    }
+    // SAFETY: `raw_ctx` points to the Box owned by `STICKER_ESC_CTX` on the main AppKit thread,
+    // uninstalled before the Box is ever replaced or dropped.
+    let ctx = unsafe { &*(raw_ctx as *const StickerEscCtx) };
+    ctx.flag.store(true, std::sync::atomic::Ordering::Release);
+    ctx.waker.wake();
+}
+
+pub fn install_sticker_esc_dismiss(
+    handle: RawWindowHandle,
+    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    waker: cpui::Waker,
+) {
+    let RawWindowHandle::AppKit(appkit) = handle else {
+        return;
+    };
+    let mut guard = match STICKER_ESC_CTX.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    unsafe { cliply_uninstall_sticker_esc_dismiss() };
+    let boxed = Box::new(StickerEscCtx { flag, waker });
+    let ptr = (&*boxed as *const StickerEscCtx) as *mut c_void;
+    *guard = Some(boxed);
+    unsafe {
+        cliply_install_sticker_esc_dismiss(appkit.ns_view.as_ptr(), on_sticker_esc_key, ptr);
+    }
+}
+
+pub fn uninstall_sticker_esc_dismiss() {
+    let mut guard = match STICKER_ESC_CTX.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    unsafe { cliply_uninstall_sticker_esc_dismiss() };
+    *guard = None;
 }
 
 pub fn configure_picker_window(handle: RawWindowHandle, glass: bool, theme_mode: ThemeMode) {

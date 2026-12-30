@@ -927,3 +927,76 @@ void cliply_apply_window_material(void *ns_view_ptr, int enable_glass, double co
         objc_setAssociatedObject(window, kGlassInstalledKey, backdrop, OBJC_ASSOCIATION_ASSIGN);
     }
 }
+
+typedef void (*CliplyEscCallback)(void *ctx);
+
+static id g_sticker_esc_monitor = nil;
+static __weak NSWindow *g_sticker_esc_window = nil;
+static CliplyEscCallback g_sticker_esc_cb = NULL;
+static void *g_sticker_esc_ctx = NULL;
+
+/// Activates the sticker picker window so keyboard events (including Esc) route to it immediately,
+/// and installs a local NSEvent monitor that dismisses the window cleanly on Esc (`keyCode == 53`)
+/// without an AppKit beep or text-field interception.
+void cliply_install_sticker_esc_dismiss(
+    void *ns_view_ptr,
+    CliplyEscCallback cb,
+    void *ctx
+) {
+    @autoreleasepool {
+        if (g_sticker_esc_monitor) {
+            [NSEvent removeMonitor:g_sticker_esc_monitor];
+            g_sticker_esc_monitor = nil;
+        }
+        g_sticker_esc_window = nil;
+        g_sticker_esc_cb = NULL;
+        g_sticker_esc_ctx = NULL;
+
+        if (!ns_view_ptr || !cb) {
+            return;
+        }
+        NSView *view = (__bridge NSView *)ns_view_ptr;
+        NSWindow *win = [view window];
+        if (!win) {
+            return;
+        }
+        // Ensure Accessory app brings the floating sticker panel to front with keyboard focus.
+        #pragma clang diagnostic push
+        #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        [[NSApplication sharedApplication] activateIgnoringOtherApps:YES];
+        #pragma clang diagnostic pop
+        [win makeKeyAndOrderFront:nil];
+
+        g_sticker_esc_window = win;
+        g_sticker_esc_cb = cb;
+        g_sticker_esc_ctx = ctx;
+
+        g_sticker_esc_monitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *event) {
+            NSWindow *target = g_sticker_esc_window;
+            if (!target || !target.isVisible) {
+                return event;
+            }
+            if (event.keyCode == 53) {
+                CliplyEscCallback fn_cb = g_sticker_esc_cb;
+                void *fn_ctx = g_sticker_esc_ctx;
+                if (fn_cb) {
+                    fn_cb(fn_ctx);
+                }
+                return nil;
+            }
+            return event;
+        }];
+    }
+}
+
+void cliply_uninstall_sticker_esc_dismiss(void) {
+    @autoreleasepool {
+        if (g_sticker_esc_monitor) {
+            [NSEvent removeMonitor:g_sticker_esc_monitor];
+            g_sticker_esc_monitor = nil;
+        }
+        g_sticker_esc_window = nil;
+        g_sticker_esc_cb = NULL;
+        g_sticker_esc_ctx = NULL;
+    }
+}

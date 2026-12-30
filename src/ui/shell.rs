@@ -318,6 +318,7 @@ pub struct CliplyApp {
     media_worker: Option<MediaWorker>,
     pending_open_picker: bool,
     pending_open_stickers: bool,
+    sticker_esc_dismiss: Arc<AtomicBool>,
     pending_open_manager: bool,
     pending_open_manager_tab: Option<ManagerTab>,
     pending_reopen_manager_tab: Option<ManagerTab>,
@@ -372,6 +373,7 @@ impl CliplyApp {
             media_worker: None,
             pending_open_picker: false,
             pending_open_stickers: false,
+            sticker_esc_dismiss: Arc::new(AtomicBool::new(false)),
             pending_open_manager: false,
             pending_open_manager_tab: None,
             pending_reopen_manager_tab: None,
@@ -929,6 +931,7 @@ impl CliplyApp {
     }
 
     fn open_sticker_picker(&mut self, app: &mut AppControl<'_>) {
+        self.sticker_esc_dismiss.store(false, Ordering::Release);
         self.paste_target = platform::record_paste_target();
         let settings = self.store.settings();
         let is_glass = settings.panel_style == PanelStyle::LiquidGlass;
@@ -958,6 +961,8 @@ impl CliplyApp {
     }
 
     fn close_sticker_picker(&mut self, app: Option<&mut AppControl<'_>>) {
+        platform::uninstall_sticker_esc_dismiss();
+        self.sticker_esc_dismiss.store(false, Ordering::Release);
         if let Some(sp) = self.sticker_picker.take() {
             if let (Some((ox, oy)), Some((lx, ly))) = (sp.opened_origin, sp.last_origin) {
                 if (lx - ox).abs() > 2.0 || (ly - oy).abs() > 2.0 {
@@ -1841,6 +1846,14 @@ impl App for CliplyApp {
                 m.tab = tab;
             }
         }
+        if self.sticker_esc_dismiss.swap(false, Ordering::AcqRel) && self.sticker_picker.is_some() {
+            let target = self.paste_target;
+            self.close_sticker_picker(Some(app));
+            if target != PasteTarget::None {
+                let _ = platform::activate_target(target);
+            }
+        }
+
         if self.pending_open_picker {
             self.pending_open_picker = false;
             self.open_picker(app);
@@ -1863,6 +1876,8 @@ impl App for CliplyApp {
                     settings.panel_style,
                     settings.theme_mode,
                     settings.auto_paste,
+                    &self.sticker_esc_dismiss,
+                    self.waker.as_ref(),
                 ),
                 None => {
                     ui.close_window();
@@ -1895,8 +1910,12 @@ impl App for CliplyApp {
                     }
                 }
                 StickerPickerAction::Close => {
+                    let target = self.paste_target;
                     self.close_sticker_picker(None);
                     ui.close_window();
+                    if target != PasteTarget::None {
+                        let _ = platform::activate_target(target);
+                    }
                 }
             }
             return;

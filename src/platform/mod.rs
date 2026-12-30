@@ -346,6 +346,22 @@ pub fn configure_picker_window(handle: RawWindowHandle, glass: bool, theme_mode:
     let _ = (handle, glass, theme_mode);
 }
 
+pub fn install_sticker_esc_dismiss(
+    handle: RawWindowHandle,
+    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    waker: cpui::Waker,
+) {
+    #[cfg(target_os = "macos")]
+    macos::install_sticker_esc_dismiss(handle, flag, waker);
+    #[cfg(not(target_os = "macos"))]
+    let _ = (handle, flag, waker);
+}
+
+pub fn uninstall_sticker_esc_dismiss() {
+    #[cfg(target_os = "macos")]
+    macos::uninstall_sticker_esc_dismiss();
+}
+
 pub fn configure_manager_window(handle: RawWindowHandle, glass: bool, theme_mode: ThemeMode) {
     #[cfg(target_os = "macos")]
     macos::configure_manager_window(handle, glass, theme_mode);

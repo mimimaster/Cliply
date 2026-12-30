@@ -144,6 +144,7 @@ impl StickerPickerState {
         self.reload(store);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn ui(
         &mut self,
         ui: &mut Ui<'_>,
@@ -151,11 +152,20 @@ impl StickerPickerState {
         panel_style: PanelStyle,
         theme_mode: ThemeMode,
         auto_paste: bool,
+        esc_dismiss_flag: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+        waker: Option<&cpui::Waker>,
     ) -> StickerPickerAction {
         let is_glass = panel_style == PanelStyle::LiquidGlass;
         if let Ok(handle) = ui.window_handle() {
             if !self.configured {
                 platform::configure_picker_window(handle.as_raw(), is_glass, theme_mode);
+                if let Some(w) = waker {
+                    platform::install_sticker_esc_dismiss(
+                        handle.as_raw(),
+                        std::sync::Arc::clone(esc_dismiss_flag),
+                        w.clone(),
+                    );
+                }
                 self.configured = true;
             }
             if let Some(origin) = platform::window_origin(handle.as_raw()) {
