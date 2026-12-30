@@ -270,6 +270,8 @@ pub struct AppSettings {
     pub prefer_plain_text: bool,
     pub picker_shortcut: String,
     pub manager_shortcut: String,
+    pub sticker_shortcut: String,
+    pub quick_save_sticker_shortcut: String,
     pub tray_click: TrayClickAction,
     pub panel_style: PanelStyle,
     pub theme_mode: ThemeMode,
@@ -300,6 +302,8 @@ impl Default for AppSettings {
             prefer_plain_text: false,
             picker_shortcut: "mod-shift-v".to_string(),
             manager_shortcut: "mod-alt-v".to_string(),
+            sticker_shortcut: "mod-shift-e".to_string(),
+            quick_save_sticker_shortcut: "mod-shift-s".to_string(),
             tray_click: TrayClickAction::Picker,
             panel_style: PanelStyle::Inkstone,
             theme_mode: ThemeMode::System,
@@ -343,6 +347,12 @@ impl AppSettings {
         }
         if self.manager_shortcut.trim().is_empty() {
             self.manager_shortcut = "mod-alt-v".to_string();
+        }
+        if self.sticker_shortcut.trim().is_empty() {
+            self.sticker_shortcut = "mod-shift-e".to_string();
+        }
+        if self.quick_save_sticker_shortcut.trim().is_empty() {
+            self.quick_save_sticker_shortcut = "mod-shift-s".to_string();
         }
         if let Some(ref f) = self.custom_font {
             let trimmed = f.trim();

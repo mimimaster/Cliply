@@ -586,6 +586,43 @@ pub fn wait_for_process_exit(pid: u32, max_wait_ms: u64) {
     }
 }
 
+pub fn write_sticker_to_pasteboard(blob_path: &Path, is_gif: bool) -> Result<i64, String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::write_sticker_to_pasteboard(blob_path, is_gif)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (blob_path, is_gif);
+        Err("当前平台暂不支持表情包粘贴".to_string())
+    }
+}
+
+pub type ClipboardImageBytes = (Vec<u8>, Option<String>);
+
+pub fn read_current_clipboard_image() -> Result<Option<ClipboardImageBytes>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::read_current_clipboard_image()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(None)
+    }
+}
+
+pub fn convert_image_to_png(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::convert_to_png(bytes)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let (w, h) = crate::storage::is_valid_png_dimensions(bytes)?;
+        Ok((bytes.to_vec(), w, h))
+    }
+}
+
 /// Opens an external HTTPS or localhost OAuth URL in the user's default browser.
 pub fn open_url(url: &str) -> Result<(), String> {
     if !(url.starts_with("https://") || url.starts_with("http://127.0.0.1:")) {

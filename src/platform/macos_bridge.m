@@ -721,6 +721,52 @@ int cliply_write_lazy_image_to_pasteboard(
     }
 }
 
+/// Publishes an animated GIF sticker to the general pasteboard with both `public.file-url`
+/// (so Chromium/Safari/Electron web editors receive an authentic animated `image/gif` File on Cmd+V)
+/// and `com.compuserve.gif` data (for native macOS apps), plus Cliply's self-marker UTI so our
+/// clipboard history poller ignores it.
+int cliply_write_gif_to_pasteboard(
+    const char *blob_path,
+    const char *self_marker_uti,
+    int64_t *out_change_count
+) {
+    if (!blob_path || blob_path[0] == '\0' || !self_marker_uti || self_marker_uti[0] == '\0') {
+        return 0;
+    }
+    @autoreleasepool {
+        NSString *nsPath = [NSString stringWithUTF8String:blob_path];
+        NSString *markerType = [NSString stringWithUTF8String:self_marker_uti];
+        if (!nsPath || !markerType) {
+            return 0;
+        }
+        NSData *gifData = [NSData dataWithContentsOfFile:nsPath];
+        if (!gifData || gifData.length == 0) {
+            return 0;
+        }
+        NSURL *fileUrl = [NSURL fileURLWithPath:nsPath];
+        if (!fileUrl) {
+            return 0;
+        }
+
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        [pb clearContents];
+
+        NSPasteboardItem *item = [[NSPasteboardItem alloc] init];
+        [item setData:[@"1" dataUsingEncoding:NSUTF8StringEncoding] forType:markerType];
+        [item setString:fileUrl.absoluteString forType:NSPasteboardTypeFileURL];
+        [item setData:gifData forType:@"com.compuserve.gif"];
+
+        BOOL ok = [pb writeObjects:@[item]];
+        if (!ok) {
+            return 0;
+        }
+        if (out_change_count) {
+            *out_change_count = (int64_t)pb.changeCount;
+        }
+        return 1;
+    }
+}
+
 static NSView *cliply_passthrough_hit_test(id self, SEL _cmd, NSPoint point) {
     (void)self;
     (void)_cmd;

@@ -124,6 +124,11 @@ extern "C" {
         self_marker_uti: *const c_char,
         out_change_count: *mut i64,
     ) -> c_int;
+    fn cliply_write_gif_to_pasteboard(
+        blob_path: *const c_char,
+        self_marker_uti: *const c_char,
+        out_change_count: *mut i64,
+    ) -> c_int;
     fn cliply_set_window_appearance(ns_view_ptr: *mut c_void, theme_mode: c_int);
     fn cliply_apply_window_material(
         ns_view_ptr: *mut c_void,
@@ -364,7 +369,7 @@ pub fn make_thumbnail_png_from_file(
     Ok((png, out_w, out_h))
 }
 
-fn convert_to_png(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
+pub fn convert_to_png(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
     crate::media::global_decode_counter().record_full();
     let mut out_ptr: *mut u8 = std::ptr::null_mut();
     let mut out_len: usize = 0;
@@ -746,6 +751,87 @@ pub fn write_item_to_pasteboard(detail: &ItemDetail, plain_only: bool) -> Result
             Ok(pb.changeCount() as i64)
         }
     }
+}
+
+/// Writes a sticker file (static PNG or animated GIF) directly to the macOS general pasteboard
+/// with Cliply's self-write marker so our clipboard history poller ignores it.
+pub fn write_sticker_to_pasteboard(blob_path: &Path, is_gif: bool) -> Result<i64, String> {
+    let c_path = CString::new(blob_path.to_string_lossy().as_bytes())
+        .map_err(|_| "表情包路径含非法字符".to_string())?;
+    let c_marker = CString::new(SELF_WRITE_UTI).map_err(|_| "内部标记含非法字符".to_string())?;
+    let mut change_count: i64 = 0;
+    let ok = unsafe {
+        if is_gif {
+            cliply_write_gif_to_pasteboard(c_path.as_ptr(), c_marker.as_ptr(), &mut change_count)
+        } else {
+            cliply_write_lazy_image_to_pasteboard(
+                c_path.as_ptr(),
+                c_marker.as_ptr(),
+                &mut change_count,
+            )
+        }
+    };
+    if ok == 0 {
+        return Err("写入表情包图片到剪贴板失败（文件可能已移除）".to_string());
+    }
+    Ok(change_count)
+}
+
+/// Reads the current macOS clipboard image bytes (preserving animated GIF when present,
+/// or reading a copied local image file URL) for one-key quick saving to stickers.
+pub fn read_current_clipboard_image() -> Result<Option<super::ClipboardImageBytes>, String> {
+    objc2::rc::autoreleasepool(|_| {
+        let pb = NSPasteboard::generalPasteboard();
+        // 1. Prefer raw animated GIF if present on pasteboard
+        let gif_type = NSString::from_str("com.compuserve.gif");
+        if let Some(data) = pb.dataForType(&gif_type) {
+            let bytes = data.to_vec();
+            if !bytes.is_empty() {
+                return Ok(Some((bytes, None)));
+            }
+        }
+        // 2. Check copied local image file URL (preserves GIF/WebP/PNG/JPG + filename label!)
+        let paths = read_pasteboard_file_urls(&pb);
+        for raw_path in paths {
+            let p = Path::new(&raw_path);
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if matches!(
+                ext.as_str(),
+                "gif" | "png" | "jpg" | "jpeg" | "webp" | "heic" | "bmp" | "tif" | "tiff"
+            ) {
+                if let Ok(bytes) = std::fs::read(p) {
+                    if !bytes.is_empty() {
+                        let label = p
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        return Ok(Some((bytes, label)));
+                    }
+                }
+            }
+        }
+        // 3. Fallback to PNG / TIFF image data on pasteboard
+        let png_type = unsafe { NSPasteboardTypePNG };
+        if let Some(data) = pb.dataForType(png_type) {
+            let bytes = data.to_vec();
+            if !bytes.is_empty() {
+                return Ok(Some((bytes, None)));
+            }
+        }
+        let tiff_type = unsafe { NSPasteboardTypeTIFF };
+        if let Some(data) = pb.dataForType(tiff_type) {
+            let bytes = data.to_vec();
+            if !bytes.is_empty() {
+                return Ok(Some((bytes, None)));
+            }
+        }
+        Ok(None)
+    })
 }
 
 pub fn save_png_dialog(default_name: &str) -> Option<String> {
