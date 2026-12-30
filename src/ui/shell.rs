@@ -821,6 +821,10 @@ impl CliplyApp {
                 .size(PICKER_WIDTH as f32, PICKER_HEIGHT as f32)
                 .themes(light, dark),
         );
+        // Opening a new window from an inactive accessory app only makes it key inside
+        // Cliply on macOS; it does not activate the application. Request focus explicitly so
+        // global-hotkey summons receive keyboard input (arrows/Esc/typing) without a click.
+        app.focus_window(picker_window());
     }
 
     fn close_picker(&mut self, app: Option<&mut AppControl<'_>>) {
@@ -854,6 +858,7 @@ impl CliplyApp {
                     .focused(true)
                     .themes(light, dark),
             );
+            app.focus_window(manager_window());
             return;
         }
         let stats = self.store.stats().unwrap_or_default();
@@ -876,6 +881,7 @@ impl CliplyApp {
                 .focused(true)
                 .themes(light, dark),
         );
+        app.focus_window(manager_window());
     }
 
     fn close_manager(&mut self, app: Option<&mut AppControl<'_>>) {
