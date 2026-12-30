@@ -416,11 +416,15 @@ impl StickerStore {
             return Err("图片体积无效或超过 20 MB 上限".to_string());
         }
 
-        // 1. Detect GIF (preserve animated GIF bytes losslessly) vs static image (normalize to PNG).
+        // 1. Detect GIF (preserve animated GIF bytes losslessly), short MP4/MOV video
+        // (convert to looping animated GIF89a), or static image (normalize to PNG).
         let is_gif = raw.len() >= 6 && (&raw[..6] == GIF87A_MAGIC || &raw[..6] == GIF89A_MAGIC);
         let (format, stored_bytes, width, height) = if is_gif {
             let (w, h) = platform::image_dimensions(raw)?;
             (StickerFormat::Gif, raw.to_vec(), w, h)
+        } else if is_mp4_or_mov_video(raw) {
+            let (gif_bytes, w, h) = convert_short_video_for_sticker(raw)?;
+            (StickerFormat::Gif, gif_bytes, w, h)
         } else if raw.len() >= 8 && &raw[..8] == PNG_MAGIC {
             let (w, h) = platform::image_dimensions(raw)?;
             (StickerFormat::Png, raw.to_vec(), w, h)
@@ -780,6 +784,45 @@ fn escape_like(raw: &str) -> String {
     raw.replace('\\', "\\\\")
         .replace('%', "\\%")
         .replace('_', "\\_")
+}
+
+fn is_mp4_or_mov_video(raw: &[u8]) -> bool {
+    if raw.len() < 12 || &raw[4..8] != b"ftyp" {
+        return false;
+    }
+    // Exclude still-image ISOBMFF brands (HEIC/HEIF/AVIF) so only actual video containers match.
+    matches!(
+        &raw[8..12],
+        b"isom"
+            | b"iso2"
+            | b"iso3"
+            | b"iso4"
+            | b"iso5"
+            | b"iso6"
+            | b"mp41"
+            | b"mp42"
+            | b"avc1"
+            | b"M4V "
+            | b"qt  "
+            | b"dash"
+            | b"MSNV"
+            | b"3gp4"
+            | b"3gp5"
+            | b"3gp6"
+    )
+}
+
+fn convert_short_video_for_sticker(raw: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
+    let (gif, w, h) = platform::convert_video_to_gif(raw, 480, 12, 12.0)?;
+    if gif.len() <= MAX_STICKER_BYTES {
+        return Ok((gif, w, h));
+    }
+    // Fallback to a tighter resolution/frame-rate pass so larger loops still fit within 20 MB.
+    let (gif_small, sw, sh) = platform::convert_video_to_gif(raw, 320, 10, 10.0)?;
+    if gif_small.len() <= MAX_STICKER_BYTES {
+        return Ok((gif_small, sw, sh));
+    }
+    Err("转换后的 GIF 超过 20 MB 上限，请换更短的动图".to_string())
 }
 
 fn write_atomic(tmp_dir: &Path, dest: &Path, bytes: &[u8]) -> Result<(), String> {

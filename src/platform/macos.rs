@@ -90,6 +90,17 @@ extern "C" {
         out_w: *mut u32,
         out_h: *mut u32,
     ) -> c_int;
+    fn cliply_convert_video_to_gif(
+        bytes: *const u8,
+        len: usize,
+        max_dim: u32,
+        fps: u32,
+        max_duration_sec: f64,
+        out_gif: *mut *mut u8,
+        out_len: *mut usize,
+        out_w: *mut u32,
+        out_h: *mut u32,
+    ) -> c_int;
     fn cliply_enable_first_mouse(ns_view_ptr: *mut c_void);
     fn cliply_save_png_panel(
         default_name: *const c_char,
@@ -449,6 +460,40 @@ pub fn convert_to_png(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
     let png = slice.to_vec();
     unsafe { cliply_free_buffer(out_ptr) };
     Ok((png, out_w, out_h))
+}
+
+pub fn convert_video_to_gif(
+    bytes: &[u8],
+    max_dim: u32,
+    fps: u32,
+    max_duration_sec: f64,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    let mut out_ptr: *mut u8 = std::ptr::null_mut();
+    let mut out_len: usize = 0;
+    let (mut out_w, mut out_h) = (0u32, 0u32);
+    let rc = unsafe {
+        cliply_convert_video_to_gif(
+            bytes.as_ptr(),
+            bytes.len(),
+            max_dim,
+            fps,
+            max_duration_sec,
+            &mut out_ptr,
+            &mut out_len,
+            &mut out_w,
+            &mut out_h,
+        )
+    };
+    if rc != 0 || out_ptr.is_null() || out_len == 0 {
+        if !out_ptr.is_null() {
+            unsafe { cliply_free_buffer(out_ptr) };
+        }
+        return Err(format!("视频转 GIF 失败（错误码 {rc}）"));
+    }
+    let slice = unsafe { std::slice::from_raw_parts(out_ptr, out_len) };
+    let gif = slice.to_vec();
+    unsafe { cliply_free_buffer(out_ptr) };
+    Ok((gif, out_w, out_h))
 }
 
 fn read_pasteboard_types(pb: &NSPasteboard) -> Vec<String> {
@@ -855,7 +900,18 @@ pub fn read_current_clipboard_image() -> Result<Option<super::ClipboardImageByte
                 .unwrap_or_default();
             if matches!(
                 ext.as_str(),
-                "gif" | "png" | "jpg" | "jpeg" | "webp" | "heic" | "bmp" | "tif" | "tiff"
+                "gif"
+                    | "png"
+                    | "jpg"
+                    | "jpeg"
+                    | "webp"
+                    | "heic"
+                    | "bmp"
+                    | "tif"
+                    | "tiff"
+                    | "mp4"
+                    | "mov"
+                    | "m4v"
             ) {
                 if let Ok(bytes) = std::fs::read(p) {
                     if !bytes.is_empty() {

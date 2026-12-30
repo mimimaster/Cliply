@@ -639,6 +639,23 @@ pub fn convert_image_to_png(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String>
     }
 }
 
+pub fn convert_video_to_gif(
+    bytes: &[u8],
+    max_dim: u32,
+    fps: u32,
+    max_duration_sec: f64,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::convert_video_to_gif(bytes, max_dim, fps, max_duration_sec)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (bytes, max_dim, fps, max_duration_sec);
+        Err("当前平台暂不支持视频转 GIF".to_string())
+    }
+}
+
 /// Opens an external HTTPS or localhost OAuth URL in the user's default browser.
 pub fn open_url(url: &str) -> Result<(), String> {
     if !(url.starts_with("https://") || url.starts_with("http://127.0.0.1:")) {
