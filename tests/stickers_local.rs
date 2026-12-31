@@ -32,7 +32,7 @@ impl Drop for TempDir {
 
 fn sample_png(seed: u8) -> Vec<u8> {
     let mut rgba = vec![0u8; 16 * 16 * 4];
-    for (i, px) in rgba.chunks_exact_mut(4).enumerate() {
+    for (i, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         px[0] = seed.wrapping_add(i as u8);
         px[1] = seed.wrapping_mul(3);
         px[2] = 180;
