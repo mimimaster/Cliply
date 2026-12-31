@@ -41,7 +41,8 @@ fn sample_png(seed: u8) -> Vec<u8> {
     encode_rgba_png(16, 16, &rgba).unwrap()
 }
 
-/// Minimal valid 1x1 GIF89a (losslessly preserved by StickerStore).
+/// Minimal valid 1x1 GIF89a (losslessly preserved by StickerStore on macOS).
+#[cfg(target_os = "macos")]
 fn sample_gif89a() -> Vec<u8> {
     vec![
         0x47, 0x49, 0x46, 0x38, 0x39, 0x61, // GIF89a
@@ -81,13 +82,25 @@ fn stickers_support_png_and_lossless_gif_dedup_packs_pagination_and_frequent() {
     let dup = store.import_bytes(&png, None, Some("重复")).unwrap();
     assert!(matches!(dup, StickerImportResult::Duplicate(it) if it.id == png_item.id));
 
-    // Import GIF89a -> preserved byte-for-byte
-    let gif = sample_gif89a();
-    let gif_res = store.import_bytes(&gif, None, Some("动图 开心")).unwrap();
-    assert!(gif_res.is_added());
-    let gif_item = gif_res.item().clone();
-    assert_eq!(gif_item.format, StickerFormat::Gif);
-    assert_eq!(fs::read(store.blob_path(&gif_item.blob_rel)).unwrap(), gif);
+    // Import GIF89a on macOS (CGImageSource decodes GIF dimensions & first-frame thumb);
+    // on non-macOS (where Stickers UI is disabled and image decoding is PNG-only), use a second PNG.
+    #[cfg(target_os = "macos")]
+    let second_item = {
+        let gif = sample_gif89a();
+        let gif_res = store.import_bytes(&gif, None, Some("动图 开心")).unwrap();
+        assert!(gif_res.is_added());
+        let gif_item = gif_res.item().clone();
+        assert_eq!(gif_item.format, StickerFormat::Gif);
+        assert_eq!(fs::read(store.blob_path(&gif_item.blob_rel)).unwrap(), gif);
+        gif_item
+    };
+    #[cfg(not(target_os = "macos"))]
+    let second_item = {
+        let png2 = sample_png(2);
+        let res = store.import_bytes(&png2, None, Some("动图 开心")).unwrap();
+        assert!(res.is_added());
+        res.item().clone()
+    };
 
     // Search by label
     let found = store
@@ -104,14 +117,14 @@ fn stickers_support_png_and_lossless_gif_dedup_packs_pagination_and_frequent() {
             .total_count,
         0
     );
-    store.record_use(gif_item.id).unwrap();
-    store.record_use(gif_item.id).unwrap();
+    store.record_use(second_item.id).unwrap();
+    store.record_use(second_item.id).unwrap();
     store.record_use(png_item.id).unwrap();
     let freq = store
         .query_page(StickerPackFilter::Frequent, "", 0, 20)
         .unwrap();
     assert_eq!(freq.total_count, 2);
-    assert_eq!(freq.items[0].id, gif_item.id);
+    assert_eq!(freq.items[0].id, second_item.id);
     assert_eq!(freq.items[1].id, png_item.id);
 
     // Custom pack CRUD & safe migration on pack delete
@@ -139,8 +152,8 @@ fn stickers_support_png_and_lossless_gif_dedup_packs_pagination_and_frequent() {
     assert_eq!(p1.items.len(), 5);
 
     // Delete removes DB row & files
-    assert!(store.delete_sticker(gif_item.id).unwrap());
-    assert!(!store.blob_path(&gif_item.blob_rel).exists());
+    assert!(store.delete_sticker(second_item.id).unwrap());
+    assert!(!store.blob_path(&second_item.blob_rel).exists());
 }
 
 #[test]
