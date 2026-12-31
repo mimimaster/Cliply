@@ -288,6 +288,30 @@ fn property_sticker_store_invariants_and_shared_2mib_bitmap_budget() {
     assert_eq!(blob_files, live_ids.len());
     assert_eq!(thumb_files, live_ids.len());
 
+    // Batch move, batch label update, and batch delete invariants.
+    let batch_pack = store.create_pack("批量分组").unwrap();
+    let mut batch_ids = Vec::new();
+    for seed in 200..204u8 {
+        let added = store.import_bytes(&sample_png(seed), None, None).unwrap();
+        batch_ids.push(added.item().id);
+    }
+    assert_eq!(store.move_many_to_pack(&batch_ids, batch_pack.id).unwrap(), 4);
+    assert_eq!(store.update_many_labels(&batch_ids, "批量标签").unwrap(), 4);
+    let moved_page = store
+        .query_page(StickerPackFilter::Pack(batch_pack.id), "批量标签", 0, 20)
+        .unwrap();
+    assert_eq!(moved_page.total_count, 4);
+    assert_eq!(store.delete_many_stickers(&batch_ids).unwrap(), 4);
+    assert_eq!(
+        store
+            .query_page(StickerPackFilter::Pack(batch_pack.id), "", 0, 20)
+            .unwrap()
+            .total_count,
+        0
+    );
+    assert_eq!(fs::read_dir(root.join("blobs")).unwrap().count(), live_ids.len());
+    assert_eq!(fs::read_dir(root.join("thumbs")).unwrap().count(), live_ids.len());
+
     // Shared 2 MiB BoundedBitmapCache invariant: interleaved positive history IDs and negative
     // sticker IDs must never collide and must never exceed IMAGE_MEMORY_CACHE_BUDGET_BYTES.
     let mut cache = BoundedBitmapCache::default();

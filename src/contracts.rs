@@ -127,6 +127,7 @@ pub enum TrayClickAction {
 pub enum PanelStyle {
     #[default]
     Inkstone,
+    PureWhite,
     LiquidGlass,
 }
 
@@ -354,6 +355,14 @@ impl AppSettings {
 
     pub fn uses_transparent_window(&self) -> bool {
         self.panel_style == PanelStyle::LiquidGlass || self.window_opacity < MAX_WINDOW_OPACITY
+    }
+
+    pub fn effective_theme_mode(&self) -> ThemeMode {
+        if self.panel_style == PanelStyle::PureWhite {
+            ThemeMode::Light
+        } else {
+            self.theme_mode
+        }
     }
 
     pub fn sanitize(&mut self) {
@@ -844,6 +853,19 @@ mod tests {
                 ..Default::default()
             };
             assert!(glass.uses_transparent_window());
+
+            let mut pure_white = AppSettings {
+                panel_style: PanelStyle::PureWhite,
+                theme_mode: ThemeMode::Dark,
+                window_opacity: raw,
+                ..Default::default()
+            };
+            assert_eq!(pure_white.effective_theme_mode(), ThemeMode::Light);
+            pure_white.sanitize();
+            assert_eq!(
+                pure_white.uses_transparent_window(),
+                pure_white.window_opacity < MAX_WINDOW_OPACITY
+            );
         }
     }
 }

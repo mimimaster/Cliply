@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use cpui::raw_window_handle::HasWindowHandle;
@@ -131,9 +132,15 @@ pub struct ManagerState {
     pub sticker_query: String,
     pub sticker_last_query: String,
     pub sticker_page_idx: usize,
+    pub sticker_page_size: usize,
     pub sticker_packs: Vec<StickerPack>,
     pub sticker_page: StickerPage,
     pub sticker_selected_id: Option<i64>,
+    pub sticker_batch_mode: bool,
+    pub sticker_selected_ids: HashSet<i64>,
+    pub sticker_batch_pack_id: Option<i64>,
+    pub sticker_batch_label_draft: String,
+    pub sticker_batch_delete_confirm: bool,
     pub sticker_label_draft: String,
     pub new_pack_name: String,
     pub rename_pack_draft: String,
@@ -181,9 +188,15 @@ impl ManagerState {
             sticker_query: String::new(),
             sticker_last_query: String::new(),
             sticker_page_idx: 0,
+            sticker_page_size: 20,
             sticker_packs: Vec::new(),
             sticker_page: StickerPage::default(),
             sticker_selected_id: None,
+            sticker_batch_mode: false,
+            sticker_selected_ids: HashSet::new(),
+            sticker_batch_pack_id: None,
+            sticker_batch_label_draft: String::new(),
+            sticker_batch_delete_confirm: false,
             sticker_label_draft: String::new(),
             new_pack_name: String::new(),
             rename_pack_draft: String::new(),
@@ -200,6 +213,13 @@ impl ManagerState {
         self.sticker_loaded = true;
         self.sticker_packs = stickers.list_packs().unwrap_or_default();
         self.sticker_total_count = self.sticker_packs.iter().map(|p| p.count).sum();
+        if let Some(pid) = self.sticker_batch_pack_id {
+            if !self.sticker_packs.iter().any(|p| p.id == pid) {
+                self.sticker_batch_pack_id = self.sticker_packs.first().map(|p| p.id);
+            }
+        } else {
+            self.sticker_batch_pack_id = self.sticker_packs.first().map(|p| p.id);
+        }
         if let StickerPackFilter::Pack(pid) = self.sticker_filter {
             if let Some(pack) = self.sticker_packs.iter().find(|p| p.id == pid) {
                 self.rename_pack_draft = pack.name.clone();
@@ -209,11 +229,12 @@ impl ManagerState {
                 self.rename_pack_draft.clear();
             }
         }
+        let page_size = self.sticker_page_size.max(1);
         if let Ok(page) = stickers.query_page(
             self.sticker_filter,
             &self.sticker_query,
             self.sticker_page_idx,
-            18,
+            page_size,
         ) {
             self.sticker_page_idx = page.page;
             self.sticker_page = page;
@@ -304,7 +325,7 @@ impl ManagerState {
                     handle.as_raw(),
                     is_glass,
                     opacity,
-                    self.settings_draft.theme_mode,
+                    self.settings_draft.effective_theme_mode(),
                 );
                 self.configured = true;
             }
@@ -415,6 +436,11 @@ impl ManagerState {
             } else if ui.key_pressed(Key::Escape) {
                 self.pending_clear_scope = None;
                 self.pending_clear_cloud_confirm = false;
+                self.sticker_batch_delete_confirm = false;
+                if self.tab == ManagerTab::Stickers && self.sticker_batch_mode {
+                    self.sticker_batch_mode = false;
+                    self.sticker_selected_ids.clear();
+                }
             }
         }
 
@@ -438,6 +464,13 @@ impl ManagerState {
             0.0
         };
         let collapsed = self.settings_draft.sidebar_collapsed;
+        let (win_w, _) = ui.window_size();
+        let content_w = if collapsed {
+            win_w
+        } else {
+            (win_w - SIDEBAR_WIDTH as f32).max(360.0)
+        };
+        let history_list_w = history_list_width(content_w);
         let pause_label = if self.settings_draft.paused {
             "恢复记录"
         } else {
@@ -600,7 +633,7 @@ impl ManagerState {
                                 ui.row()
                                     .style(
                                         Style::row()
-                                            .w(310.0)
+                                            .w(history_list_w)
                                             .h_fill()
                                             .pb(top_bar_pad_b)
                                             .items_center()
@@ -809,127 +842,146 @@ impl ManagerState {
             self.settings_draft.panel_style,
             self.settings_draft.window_opacity,
         );
+        let (win_w, _) = ui.window_size();
+        let content_w = if self.settings_draft.sidebar_collapsed {
+            win_w
+        } else {
+            (win_w - SIDEBAR_WIDTH as f32).max(360.0)
+        };
+        let list_w = history_list_width(content_w);
+        let detail_preview_sz = (content_w - list_w - 68.0).clamp(160.0, 320.0);
 
-        // Middle list column (s2)
+        // Middle list column (s2): horizontal padding lives on the header & inside `ui.list`
+        // so the list's pinned right scrollbar sits cleanly in the outer 12px margin without
+        // overlapping row pin icons.
         ui.column()
             .style(
                 Style::column()
-                    .w(310.0)
+                    .w(list_w)
                     .h_fill()
-                    .px(12.0)
                     .pt(4.0)
-                    .pb(12.0)
                     .gap(8.0)
                     .bg(p.s2),
             )
             .children(|ui| {
-                // Search row
-                ui.row()
-                    .style(
-                        Style::row()
-                            .w_fill()
-                            .items_center()
-                            .gap(6.0)
-                            .px(10.0)
-                            .py(6.0)
-                            .bg(p.s3)
-                            .rounded(8.0),
-                    )
+                ui.column()
+                    .style(Style::column().w_fill().px(12.0).gap(8.0))
                     .children(|ui| {
-                        ui.icon(IconName::Search).size(14.0).text_color(p.t3);
-                        let resp = ui
-                            .text_input(&mut self.query)
-                            .placeholder("搜索历史内容…")
-                            .unframed()
-                            .w_fill()
-                            .response();
-                        if resp.changed() {
+                        // Search row
+                        ui.row()
+                            .style(
+                                Style::row()
+                                    .w_fill()
+                                    .items_center()
+                                    .gap(6.0)
+                                    .px(10.0)
+                                    .py(6.0)
+                                    .bg(p.s3)
+                                    .rounded(8.0),
+                            )
+                            .children(|ui| {
+                                ui.icon(IconName::Search).size(14.0).text_color(p.t3);
+                                let resp = ui
+                                    .text_input(&mut self.query)
+                                    .placeholder("搜索历史内容…")
+                                    .unframed()
+                                    .w_fill()
+                                    .response();
+                                if resp.changed() {
+                                    action = ManagerAction::QueryChanged;
+                                }
+                            });
+
+                        if filter_bar(ui, &mut self.filter) {
                             action = ManagerAction::QueryChanged;
                         }
-                    });
 
-                if filter_bar(ui, &mut self.filter) {
-                    action = ManagerAction::QueryChanged;
-                }
-
-                if let Some(warn) = disk_warning {
-                    status_banner(ui, p, IconName::Warning, warn, true);
-                }
-
-                // Batch clear bar (inline confirmation, zero nested modals)
-                ui.row()
-                    .style(Style::row().w_fill().items_center().justify_between())
-                    .children(|ui| {
-                        ui.text(format!("{} 条结果", self.total_count))
-                            .text_sm()
-                            .text_color(p.t3);
-                        if let Some(scope) = self.pending_clear_scope {
-                            ui.row()
-                                .style(Style::row().items_center().gap(4.0))
-                                .children(|ui| {
-                                    if ui
-                                        .button(format!("确认清{}", scope.label_zh()))
-                                        .danger()
-                                        .small()
-                                        .clicked()
-                                    {
-                                        self.pending_clear_scope = None;
-                                        action = ManagerAction::ClearScope { scope };
-                                    }
-                                    if ui.button("取消").ghost().small().clicked() {
-                                        self.pending_clear_scope = None;
-                                    }
-                                });
-                        } else {
-                            ui.row()
-                                .style(Style::row().items_center().gap(2.0))
-                                .children(|ui| {
-                                    if ui
-                                        .button("5分")
-                                        .ghost()
-                                        .small()
-                                        .tooltip("清理近 5 分钟非置顶")
-                                        .clicked()
-                                    {
-                                        self.pending_clear_scope = Some(ClearScope::Last5Minutes);
-                                    }
-                                    if ui
-                                        .button("15分")
-                                        .ghost()
-                                        .small()
-                                        .tooltip("清理近 15 分钟非置顶")
-                                        .clicked()
-                                    {
-                                        self.pending_clear_scope = Some(ClearScope::Last15Minutes);
-                                    }
-                                    if ui
-                                        .button("清空")
-                                        .ghost()
-                                        .small()
-                                        .tooltip("清空全部非置顶")
-                                        .clicked()
-                                    {
-                                        self.pending_clear_scope = Some(ClearScope::AllUnpinned);
-                                    }
-                                });
+                        if let Some(warn) = disk_warning {
+                            status_banner(ui, p, IconName::Warning, warn, true);
                         }
+
+                        // Batch clear bar (inline confirmation, zero nested modals)
+                        ui.row()
+                            .style(Style::row().w_fill().items_center().justify_between())
+                            .children(|ui| {
+                                ui.text(format!("{} 条结果", self.total_count))
+                                    .text_sm()
+                                    .text_color(p.t3);
+                                if let Some(scope) = self.pending_clear_scope {
+                                    ui.row()
+                                        .style(Style::row().items_center().gap(4.0))
+                                        .children(|ui| {
+                                            if ui
+                                                .button(format!("确认清{}", scope.label_zh()))
+                                                .danger()
+                                                .small()
+                                                .clicked()
+                                            {
+                                                self.pending_clear_scope = None;
+                                                action = ManagerAction::ClearScope { scope };
+                                            }
+                                            if ui.button("取消").ghost().small().clicked() {
+                                                self.pending_clear_scope = None;
+                                            }
+                                        });
+                                } else {
+                                    ui.row()
+                                        .style(Style::row().items_center().gap(2.0))
+                                        .children(|ui| {
+                                            if ui
+                                                .button("5分")
+                                                .ghost()
+                                                .small()
+                                                .tooltip("清理近 5 分钟非置顶")
+                                                .clicked()
+                                            {
+                                                self.pending_clear_scope =
+                                                    Some(ClearScope::Last5Minutes);
+                                            }
+                                            if ui
+                                                .button("15分")
+                                                .ghost()
+                                                .small()
+                                                .tooltip("清理近 15 分钟非置顶")
+                                                .clicked()
+                                            {
+                                                self.pending_clear_scope =
+                                                    Some(ClearScope::Last15Minutes);
+                                            }
+                                            if ui
+                                                .button("清空")
+                                                .ghost()
+                                                .small()
+                                                .tooltip("清空全部非置顶")
+                                                .clicked()
+                                            {
+                                                self.pending_clear_scope =
+                                                    Some(ClearScope::AllUnpinned);
+                                            }
+                                        });
+                                }
+                            });
                     });
 
-                // Virtual list
+                // Virtual list (full column width so scrollbar renders in the outer 12px gutter)
                 if self.items.is_empty() {
-                    empty_state(
-                        ui,
-                        p,
-                        IconName::Clipboard,
-                        "没有匹配记录",
-                        "复制内容后会自动收录",
-                    );
+                    ui.column()
+                        .style(Style::column().fill().px(12.0).pb(12.0))
+                        .children(|ui| {
+                            empty_state(
+                                ui,
+                                p,
+                                IconName::Clipboard,
+                                "没有匹配记录",
+                                "复制内容后会自动收录",
+                            );
+                        });
                 } else {
                     let selected_id = self.selected_id;
                     let mut picked: Option<i64> = None;
                     ui.list(self.items.len())
                         .row_height(56.0)
-                        .fill()
+                        .style(Style::column().fill().px(12.0).pb(12.0))
                         .row_key(|row| self.items.get(row).map_or(row as i64, |i| i.id))
                         .show(|ui, row| {
                             let Some(item) = self.items.get(row) else {
@@ -1053,7 +1105,7 @@ impl ManagerState {
                             }
                             if self.settings_draft.show_image_preview {
                                 if let Some(ref bmp) = self.preview_bitmap {
-                                    ui.image(bmp).size(320.0, 320.0);
+                                    ui.image(bmp).size(detail_preview_sz, detail_preview_sz);
                                 } else {
                                     ui.text("正在加载预览…").text_sm().text_color(p.t3);
                                 }
@@ -1220,36 +1272,68 @@ impl ManagerState {
         thumbs: &mut BoundedBitmapCache,
         stickers: &StickerStore,
     ) -> ManagerAction {
-        if !self.sticker_loaded {
+        let (win_w, win_h) = ui.window_size();
+        let content_w = if self.settings_draft.sidebar_collapsed {
+            win_w
+        } else {
+            (win_w - SIDEBAR_WIDTH as f32).max(360.0)
+        };
+        let outer_pad = if content_w < 600.0 { 14.0 } else { 20.0 };
+        let inner_w = (content_w - outer_pad * 2.0).max(320.0);
+        let compact = inner_w < 580.0;
+        let detail_w = if inner_w >= 760.0 {
+            216.0
+        } else if inner_w >= 580.0 {
+            192.0
+        } else {
+            172.0
+        };
+        let grid_inner_w = (inner_w - detail_w - 12.0 - 20.0).max(200.0);
+        let cols = ((grid_inner_w + 8.0) / 76.0).floor().clamp(3.0, 8.0) as usize;
+        let avail_grid_h = (win_h - 248.0).max(160.0);
+        let rows = (avail_grid_h / 82.0).floor().clamp(2.0, 6.0) as usize;
+        let desired_page_size = cols * rows;
+
+        if !self.sticker_loaded || self.sticker_page_size != desired_page_size {
+            self.sticker_page_size = desired_page_size;
             self.reload_stickers(stickers, thumbs);
         }
 
         let mut action = ManagerAction::None;
         let mut need_reload = false;
 
+        let mut import_paths: Vec<PathBuf> = Vec::new();
         if let Some(paths) = ui.file_dialog_result("import_stickers") {
-            let paths: Vec<PathBuf> = paths.to_vec();
+            import_paths.extend(paths.iter().cloned());
+        }
+        if !ui.input().dropped.is_empty() {
+            import_paths.extend(ui.input().dropped.iter().cloned());
+        }
+        if !import_paths.is_empty() {
             let target_pack = match self.sticker_filter {
                 StickerPackFilter::Pack(pid) => Some(pid),
                 _ => None,
             };
             let mut added = 0usize;
             let mut dup = 0usize;
-            for path in paths {
+            let mut failed = 0usize;
+            for path in import_paths {
                 match stickers.import_file(&path, target_pack, None) {
                     Ok(res) if res.is_added() => added += 1,
                     Ok(_) => dup += 1,
-                    Err(_) => {}
+                    Err(_) => failed += 1,
                 }
             }
             self.toast_message = Some(if added > 0 && dup > 0 {
                 format!("已导入 {added} 张表情（跳过 {dup} 张重复）")
+            } else if added > 0 && failed > 0 {
+                format!("已导入 {added} 张表情（{failed} 个文件跳过）")
             } else if added > 0 {
                 format!("已导入 {added} 张表情")
             } else if dup > 0 {
                 "所选图片已在表情包中".to_string()
             } else {
-                "未能导入所选图片（仅支持 PNG/JPG/GIF/WebP）".to_string()
+                "未能导入所选文件（仅支持 PNG/JPG/GIF/WebP/MP4，≤ 20 MB）".to_string()
             });
             need_reload = true;
         }
@@ -1258,6 +1342,9 @@ impl ManagerState {
         let items_snap = self.sticker_page.items.clone();
         let total_pages = self.sticker_page.total_pages.max(1);
         let cur_page = self.sticker_page_idx;
+        let batch_active = self.sticker_batch_mode || !self.sticker_selected_ids.is_empty();
+        let selected_count = self.sticker_selected_ids.len();
+        let cmd_held = ui.input().command;
         let selected_item = self
             .sticker_selected_id
             .and_then(|sid| items_snap.iter().find(|i| i.id == sid).cloned());
@@ -1267,6 +1354,13 @@ impl ManagerState {
         let mut rename_pack_req: Option<(i64, String)> = None;
         let mut delete_pack_req: Option<i64> = None;
         let mut select_sticker: Option<(i64, String)> = None;
+        let mut toggle_batch_id: Option<i64> = None;
+        let mut toggle_batch_mode = false;
+        let mut select_all_page = false;
+        let mut clear_batch_selection = false;
+        let mut batch_move_pack_req: Option<i64> = None;
+        let mut batch_label_req: Option<String> = None;
+        let mut batch_delete_exec = false;
         let mut save_label_req: Option<(i64, String)> = None;
         let mut move_pack_req: Option<(i64, i64)> = None;
         let mut delete_sticker_req: Option<i64> = None;
@@ -1276,95 +1370,149 @@ impl ManagerState {
             self.settings_draft.panel_style,
             self.settings_draft.window_opacity,
         );
+        let detail_preview_sz = (detail_w - 32.0)
+            .min((win_h - 392.0).max(72.0))
+            .clamp(72.0, 140.0);
 
         ui.column()
             .style(
                 Style::column()
                     .fill()
-                    .px(24.0)
+                    .px(outer_pad)
                     .pt(8.0)
-                    .pb(24.0)
-                    .gap(12.0)
+                    .pb(outer_pad)
+                    .gap(10.0)
                     .bg(p.s3),
             )
             .children(|ui| {
-                // Header row
+                // Responsive toolbar row (wraps cleanly at narrow widths; no redundant title)
                 ui.row()
                     .style(
                         Style::row()
                             .w_fill()
+                            .flex_wrap()
                             .items_center()
                             .justify_between()
-                            .gap(10.0),
+                            .gap_x(8.0)
+                            .gap_y(6.0),
                     )
                     .children(|ui| {
-                        ui.row().style(Style::row().items_center().gap(8.0)).children(|ui| {
-                            ui.icon(IconName::Smile).size(16.0).text_color(p.zhu);
-                            ui.text("本地表情包").font_semibold().text_color(p.t1);
-                            ui.text(format!("（共 {} 张 · 仅存本机）", self.sticker_total_count))
-                                .text_sm()
-                                .text_color(p.t3);
-                        });
-                        ui.row().style(Style::row().items_center().gap(6.0)).children(|ui| {
-                            if ui
-                                .button("唤起表情面板")
-                                .icon(IconName::Smile)
-                                .ghost()
-                                .small()
-                                .clicked()
-                            {
-                                action = ManagerAction::OpenStickerPicker;
-                            }
-                            if ui
-                                .button("从剪贴板收图")
-                                .icon(IconName::Clipboard)
-                                .ghost()
-                                .small()
-                                .clicked()
-                            {
-                                action = ManagerAction::ImportStickerFromClipboard;
-                            }
-                            if ui
-                                .button("导入图片/GIF…")
-                                .icon(IconName::Upload)
-                                .primary()
-                                .small()
-                                .clicked()
-                            {
-                                ui.show_file_dialog(
-                                    "import_stickers",
-                                    FileDialog::open_files()
-                                        .title("选择表情图片或 GIF 动图")
-                                        .filter(
-                                            "图片与 GIF",
-                                            &["png", "jpg", "jpeg", "gif", "webp", "heic", "bmp"],
-                                        ),
-                                );
-                            }
-                        });
+                        ui.text(if batch_active {
+                            format!("已选 {selected_count} / 共 {} 张", self.sticker_total_count)
+                        } else {
+                            format!("共 {} 张", self.sticker_total_count)
+                        })
+                        .text_sm()
+                        .text_color(if batch_active { p.zhu } else { p.t3 });
+
+                        ui.row()
+                            .style(Style::row().flex_wrap().items_center().gap(6.0))
+                            .children(|ui| {
+                                let batch_btn = ui
+                                    .button(if batch_active { "完成" } else { "批量" })
+                                    .icon(IconName::SquareCheck);
+                                let batch_clicked = if batch_active {
+                                    batch_btn
+                                        .primary()
+                                        .small()
+                                        .tooltip("退出批量多选")
+                                        .clicked()
+                                } else {
+                                    batch_btn
+                                        .ghost()
+                                        .small()
+                                        .tooltip("批量多选移动分组、设标签或删除（也可按住 ⌘ 点击多选）")
+                                        .clicked()
+                                };
+                                if batch_clicked {
+                                    toggle_batch_mode = true;
+                                }
+                                if ui
+                                    .button("表情面板")
+                                    .icon(IconName::Smile)
+                                    .ghost()
+                                    .small()
+                                    .tooltip("唤起表情快选面板")
+                                    .clicked()
+                                {
+                                    action = ManagerAction::OpenStickerPicker;
+                                }
+                                if ui
+                                    .button("剪贴板收图")
+                                    .icon(IconName::Clipboard)
+                                    .ghost()
+                                    .small()
+                                    .tooltip("从当前剪贴板导入图片或 GIF")
+                                    .clicked()
+                                {
+                                    action = ManagerAction::ImportStickerFromClipboard;
+                                }
+                                if ui
+                                    .button("导入…")
+                                    .icon(IconName::Upload)
+                                    .primary()
+                                    .small()
+                                    .tooltip("批量选择本地图片/GIF 导入（也支持直接拖入窗口）")
+                                    .clicked()
+                                {
+                                    ui.show_file_dialog(
+                                        "import_stickers",
+                                        FileDialog::open_files()
+                                            .title("选择表情图片或 GIF 动图")
+                                            .filter(
+                                                "图片与 GIF",
+                                                &[
+                                                    "png", "jpg", "jpeg", "gif", "webp", "heic",
+                                                    "bmp", "mp4", "mov", "m4v",
+                                                ],
+                                            ),
+                                    );
+                                }
+                            });
                     });
 
-                // Search + create pack row
+                // Responsive search + create pack row
                 ui.row()
-                    .style(Style::row().w_fill().items_center().gap(8.0))
+                    .style(
+                        Style::row()
+                            .w_fill()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_x(8.0)
+                            .gap_y(6.0),
+                    )
                     .children(|ui| {
-                        ui.text_input(&mut self.sticker_query)
-                            .placeholder("搜索表情备注或标签…")
-                            .w_fill();
-                        ui.text_input(&mut self.new_pack_name)
-                            .placeholder("新分组名称…")
-                            .w(150.0);
-                        if ui.button("新建分组").icon(IconName::Plus).small().clicked() {
-                            let name = self.new_pack_name.trim().to_string();
-                            if !name.is_empty() {
-                                create_pack_name = Some(name);
-                            }
-                        }
+                        ui.column()
+                            .style(Style::column().w_fill().min_w(160.0))
+                            .children(|ui| {
+                                ui.text_input(&mut self.sticker_query)
+                                    .placeholder("搜索表情备注或标签…")
+                                    .w_fill();
+                            });
+                        ui.row()
+                            .style(Style::row().items_center().gap(6.0))
+                            .children(|ui| {
+                                ui.text_input(&mut self.new_pack_name)
+                                    .placeholder("新分组…")
+                                    .w(if compact { 108.0 } else { 132.0 });
+                                if ui
+                                    .button("新建")
+                                    .icon(IconName::Plus)
+                                    .small()
+                                    .tooltip("新建分组")
+                                    .clicked()
+                                {
+                                    let name = self.new_pack_name.trim().to_string();
+                                    if !name.is_empty() {
+                                        create_pack_name = Some(name);
+                                    }
+                                }
+                            });
                     });
 
-                // Pack selector pills
+                // Wrapping pack selector pills
                 ui.row()
-                    .style(Style::row().w_fill().items_center().gap(6.0))
+                    .style(Style::row().w_fill().flex_wrap().items_center().gap(6.0))
                     .children(|ui| {
                         let mut pills: Vec<(StickerPackFilter, String)> =
                             vec![(StickerPackFilter::All, "全部".to_string())];
@@ -1374,7 +1522,7 @@ impl ManagerState {
                                 format!("{} ({})", pack.name, pack.count),
                             ));
                         }
-                        for (flt, title) in pills.into_iter().take(8) {
+                        for (flt, title) in pills {
                             let active = self.sticker_filter == flt;
                             let bg = if active { p.zhu_wash } else { card_bg };
                             let hover_bg = if active { p.zhu_wash } else { p.hover_wash };
@@ -1394,12 +1542,13 @@ impl ManagerState {
                         }
                     });
 
-                // Selected pack rename/delete bar
+                // Selected pack rename/delete bar (wraps cleanly)
                 if let StickerPackFilter::Pack(pid) = self.sticker_filter {
                     ui.row()
                         .style(
                             Style::row()
                                 .w_fill()
+                                .flex_wrap()
                                 .items_center()
                                 .gap(8.0)
                                 .px(10.0)
@@ -1409,14 +1558,15 @@ impl ManagerState {
                         )
                         .children(|ui| {
                             ui.text("当前分组：").text_sm().text_color(p.t3);
-                            ui.text_input(&mut self.rename_pack_draft).w(180.0);
+                            ui.text_input(&mut self.rename_pack_draft)
+                                .w(if compact { 120.0 } else { 164.0 });
                             if ui.button("改名").small().clicked() {
                                 rename_pack_req = Some((pid, self.rename_pack_draft.clone()));
                             }
                             ui.spacer();
                             if packs_snap.len() > 1
                                 && ui
-                                    .button("删除此分组")
+                                    .button("删除分组")
                                     .icon(IconName::Trash)
                                     .danger()
                                     .small()
@@ -1428,7 +1578,7 @@ impl ManagerState {
                         });
                 }
 
-                // Body: 6x3 sticker grid + right detail editor
+                // Body: responsive cols×rows sticker grid + right detail / batch editor
                 ui.row()
                     .style(Style::row().fill().gap(12.0))
                     .children(|ui| {
@@ -1449,24 +1599,35 @@ impl ManagerState {
                                         p,
                                         IconName::Smile,
                                         "还没有表情包",
-                                        "点右上角「导入图片/GIF…」、网页右键收藏、或从剪贴板收图",
+                                        "点击右上角「导入…」、拖入图片或从剪贴板收图",
                                     );
                                 } else {
-                                    for row_idx in 0..3usize {
-                                        let start = row_idx * 6;
+                                    for row_idx in 0..rows {
+                                        let start = row_idx * cols;
                                         if start >= items_snap.len() {
                                             break;
                                         }
                                         ui.row()
                                             .style(Style::row().w_fill().gap(8.0))
                                             .children(|ui| {
-                                                for col_idx in 0..6usize {
+                                                for col_idx in 0..cols {
                                                     let Some(item) = items_snap.get(start + col_idx)
                                                     else {
-                                                        break;
+                                                        // Keep column alignment uniform on trailing partial row.
+                                                        ui.column()
+                                                            .style(
+                                                                Style::column().w_fill().h(74.0),
+                                                            )
+                                                            .children(|_| {});
+                                                        continue;
                                                     };
-                                                    let is_sel =
-                                                        self.sticker_selected_id == Some(item.id);
+                                                    let is_batch_sel =
+                                                        self.sticker_selected_ids.contains(&item.id);
+                                                    let is_sel = if batch_active {
+                                                        is_batch_sel
+                                                    } else {
+                                                        self.sticker_selected_id == Some(item.id)
+                                                    };
                                                     let bg = if is_sel { p.zhu_wash } else { p.s1 };
                                                     let hover_bg = if is_sel {
                                                         p.zhu_wash
@@ -1479,7 +1640,7 @@ impl ManagerState {
                                                         .column()
                                                         .style(
                                                             Style::column()
-                                                                .w(68.0)
+                                                                .w_fill()
                                                                 .h(74.0)
                                                                 .p(4.0)
                                                                 .items_center()
@@ -1490,22 +1651,42 @@ impl ManagerState {
                                                         .hover(move |s| s.bg(hover_bg))
                                                         .children_with_response(|ui| {
                                                             if let Some(bmp) = bmp {
-                                                                ui.image(&bmp).size(56.0, 52.0);
+                                                                ui.image(&bmp).size(52.0, 50.0);
                                                             } else {
                                                                 ui.icon(IconName::Image)
                                                                     .size(20.0)
                                                                     .text_color(p.t3);
                                                             }
-                                                            if item.format == StickerFormat::Gif {
-                                                                ui.text("GIF")
-                                                                    .text_sm()
-                                                                    .font_semibold()
-                                                                    .text_color(p.zhu);
-                                                            }
+                                                            ui.row()
+                                                                .style(
+                                                                    Style::row()
+                                                                        .items_center()
+                                                                        .gap(3.0),
+                                                                )
+                                                                .children(|ui| {
+                                                                    if batch_active && is_batch_sel
+                                                                    {
+                                                                        ui.icon(IconName::Check)
+                                                                            .size(11.0)
+                                                                            .text_color(p.zhu);
+                                                                    }
+                                                                    if item.format
+                                                                        == StickerFormat::Gif
+                                                                    {
+                                                                        ui.text("GIF")
+                                                                            .text_sm()
+                                                                            .font_semibold()
+                                                                            .text_color(p.zhu);
+                                                                    }
+                                                                });
                                                         });
                                                     if resp.clicked() {
-                                                        select_sticker =
-                                                            Some((item.id, item.label.clone()));
+                                                        if batch_active || cmd_held {
+                                                            toggle_batch_id = Some(item.id);
+                                                        } else {
+                                                            select_sticker =
+                                                                Some((item.id, item.label.clone()));
+                                                        }
                                                     }
                                                 }
                                             });
@@ -1517,8 +1698,10 @@ impl ManagerState {
                                     .style(
                                         Style::row()
                                             .w_fill()
+                                            .flex_wrap()
                                             .items_center()
-                                            .justify_between(),
+                                            .justify_between()
+                                            .gap(6.0),
                                     )
                                     .children(|ui| {
                                         ui.text(format!(
@@ -1528,8 +1711,9 @@ impl ManagerState {
                                         ))
                                         .text_sm()
                                         .text_color(p.t3);
-                                        ui.row().style(Style::row().items_center().gap(6.0)).children(
-                                            |ui| {
+                                        ui.row()
+                                            .style(Style::row().items_center().gap(4.0))
+                                            .children(|ui| {
                                                 if ui
                                                     .button("上一页")
                                                     .ghost()
@@ -1539,9 +1723,13 @@ impl ManagerState {
                                                 {
                                                     next_page = Some(cur_page - 1);
                                                 }
-                                                ui.text(format!("{} / {}", cur_page + 1, total_pages))
-                                                    .text_sm()
-                                                    .text_color(p.t2);
+                                                ui.text(format!(
+                                                    "{} / {}",
+                                                    cur_page + 1,
+                                                    total_pages
+                                                ))
+                                                .text_sm()
+                                                .text_color(p.t2);
                                                 if ui
                                                     .button("下一页")
                                                     .ghost()
@@ -1551,31 +1739,111 @@ impl ManagerState {
                                                 {
                                                     next_page = Some(cur_page + 1);
                                                 }
-                                            },
-                                        );
+                                            });
                                     });
                             });
 
-                        // Right detail / tag editor
-                        ui.column()
+                        // Right detail / batch panel (responsive width + vertical scroll on short windows)
+                        ui.scroll()
                             .style(
                                 Style::column()
-                                    .w(210.0)
+                                    .w(detail_w)
                                     .h_fill()
                                     .p(12.0)
-                                    .gap(10.0)
+                                    .gap(8.0)
                                     .bg(card_bg)
                                     .rounded(10.0),
                             )
                             .children(|ui| {
-                                if let Some(sel) = selected_item {
+                                if batch_active {
+                                    ui.text(format!("批量处理（已选 {selected_count} 张）"))
+                                        .font_medium()
+                                        .text_color(p.t1);
+                                    ui.row()
+                                        .style(Style::row().w_fill().flex_wrap().gap(6.0))
+                                        .children(|ui| {
+                                            if ui.button("全选本页").ghost().small().clicked() {
+                                                select_all_page = true;
+                                            }
+                                            if selected_count > 0
+                                                && ui.button("清空已选").ghost().small().clicked()
+                                            {
+                                                clear_batch_selection = true;
+                                            }
+                                        });
+
+                                    if selected_count > 0 {
+                                        ui.text("批量移动分组").text_sm().text_color(p.t2);
+                                        let mut target_pack = self
+                                            .sticker_batch_pack_id
+                                            .or_else(|| packs_snap.first().map(|pk| pk.id))
+                                            .unwrap_or(0);
+                                        let pack_opts: Vec<(i64, &str)> = packs_snap
+                                            .iter()
+                                            .map(|pk| (pk.id, pk.name.as_str()))
+                                            .collect();
+                                        if !pack_opts.is_empty()
+                                            && ui.select(&mut target_pack, &pack_opts).changed()
+                                        {
+                                            self.sticker_batch_pack_id = Some(target_pack);
+                                        }
+                                        if ui.button("移入所选分组").small().clicked()
+                                            && target_pack != 0
+                                        {
+                                            batch_move_pack_req = Some(target_pack);
+                                        }
+
+                                        ui.text("批量备注 / 标签").text_sm().text_color(p.t2);
+                                        ui.text_input(&mut self.sticker_batch_label_draft)
+                                            .placeholder("统一搜索关键词…")
+                                            .w_fill();
+                                        if ui.button("应用备注").small().clicked() {
+                                            batch_label_req =
+                                                Some(self.sticker_batch_label_draft.clone());
+                                        }
+
+                                        ui.spacer();
+                                        if self.sticker_batch_delete_confirm {
+                                            ui.row()
+                                                .style(Style::row().w_fill().flex_wrap().gap(6.0))
+                                                .children(|ui| {
+                                                    if ui
+                                                        .button(format!(
+                                                            "确认删除 {selected_count} 张"
+                                                        ))
+                                                        .danger()
+                                                        .small()
+                                                        .clicked()
+                                                    {
+                                                        batch_delete_exec = true;
+                                                    }
+                                                    if ui.button("取消").ghost().small().clicked() {
+                                                        self.sticker_batch_delete_confirm = false;
+                                                    }
+                                                });
+                                        } else if ui
+                                            .button(format!("批量删除 ({selected_count})"))
+                                            .icon(IconName::Trash)
+                                            .danger()
+                                            .small()
+                                            .clicked()
+                                        {
+                                            self.sticker_batch_delete_confirm = true;
+                                        }
+                                    } else {
+                                        ui.text("点击左侧图片多选，或点上方「全选本页」")
+                                            .text_sm()
+                                            .text_color(p.t3);
+                                    }
+                                } else if let Some(sel) = selected_item {
                                     if let Some(bmp) =
                                         thumbs.get(sticker_thumb_cache_key(sel.id))
                                     {
                                         ui.row()
                                             .style(Style::row().w_fill().justify_center())
                                             .children(|ui| {
-                                                ui.image(&bmp).size(140.0, 140.0);
+                                                ui.image(&bmp)
+                                                    .size(detail_preview_sz, detail_preview_sz);
                                             });
                                     }
                                     ui.text(format!(
@@ -1628,13 +1896,81 @@ impl ManagerState {
                                         }
                                     });
                                 } else {
-                                    ui.text("点击左侧任意表情查看详情、修改备注或切换分组")
+                                    ui.text("点击左侧图片查看详情，或按住 ⌘ 多选批量处理")
                                         .text_sm()
                                         .text_color(p.t3);
                                 }
                             });
                     });
             });
+
+        if toggle_batch_mode {
+            if batch_active {
+                self.sticker_batch_mode = false;
+                self.sticker_selected_ids.clear();
+                self.sticker_batch_delete_confirm = false;
+            } else {
+                self.sticker_batch_mode = true;
+                self.sticker_batch_delete_confirm = false;
+            }
+        }
+        if let Some(id) = toggle_batch_id {
+            self.sticker_batch_mode = true;
+            self.sticker_batch_delete_confirm = false;
+            if !self.sticker_selected_ids.remove(&id) {
+                self.sticker_selected_ids.insert(id);
+            }
+        }
+        if select_all_page {
+            self.sticker_batch_mode = true;
+            self.sticker_batch_delete_confirm = false;
+            for item in &items_snap {
+                self.sticker_selected_ids.insert(item.id);
+            }
+        }
+        if clear_batch_selection {
+            self.sticker_selected_ids.clear();
+            self.sticker_batch_delete_confirm = false;
+        }
+        if let Some(pack_id) = batch_move_pack_req {
+            let ids: Vec<i64> = self.sticker_selected_ids.iter().copied().collect();
+            match stickers.move_many_to_pack(&ids, pack_id) {
+                Ok(n) => {
+                    self.sticker_selected_ids.clear();
+                    self.sticker_batch_delete_confirm = false;
+                    self.toast_message = Some(format!("已移动 {n} 张表情到所选分组"));
+                    need_reload = true;
+                }
+                Err(err) => self.toast_message = Some(err),
+            }
+        }
+        if let Some(label) = batch_label_req {
+            let ids: Vec<i64> = self.sticker_selected_ids.iter().copied().collect();
+            match stickers.update_many_labels(&ids, &label) {
+                Ok(n) => {
+                    self.sticker_batch_label_draft.clear();
+                    self.toast_message = Some(format!("已更新 {n} 张表情的备注"));
+                    need_reload = true;
+                }
+                Err(err) => self.toast_message = Some(err),
+            }
+        }
+        if batch_delete_exec {
+            let ids: Vec<i64> = self.sticker_selected_ids.iter().copied().collect();
+            match stickers.delete_many_stickers(&ids) {
+                Ok(n) => {
+                    for id in &ids {
+                        thumbs.remove_item(-*id);
+                    }
+                    self.sticker_selected_ids.clear();
+                    self.sticker_batch_delete_confirm = false;
+                    self.sticker_selected_id = None;
+                    self.toast_message = Some(format!("已批量删除 {n} 张表情"));
+                    need_reload = true;
+                }
+                Err(err) => self.toast_message = Some(err),
+            }
+        }
 
         if let Some(name) = create_pack_name {
             match stickers.create_pack(&name) {
@@ -1972,6 +2308,7 @@ impl ManagerState {
                             .style(
                                 Style::row()
                                     .w_fill()
+                                    .flex_wrap()
                                     .items_center()
                                     .justify_between()
                                     .gap(10.0),
@@ -1980,11 +2317,12 @@ impl ManagerState {
                                 ui.text("面板外观").text_color(p.t1);
                                 let mut style = self.settings_draft.panel_style;
                                 if ui.segmented(&mut style).small().children(|g| {
-                                    g.item(PanelStyle::Inkstone, "纯净实色");
+                                    g.item(PanelStyle::Inkstone, "砚石实色");
+                                    g.item(PanelStyle::PureWhite, "纯净白");
                                     g.item(
                                         PanelStyle::LiquidGlass,
                                         if cfg!(target_os = "macos") {
-                                            "macOS 液态玻璃"
+                                            "液态玻璃"
                                         } else if cfg!(target_os = "linux") {
                                             "半透明通透"
                                         } else {
@@ -1996,26 +2334,28 @@ impl ManagerState {
                                     dirty = true;
                                 }
                             });
-                        ui.row()
-                            .style(
-                                Style::row()
-                                    .w_fill()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(10.0),
-                            )
-                            .children(|ui| {
-                                ui.text("主题颜色").text_color(p.t1);
-                                let mut mode = self.settings_draft.theme_mode;
-                                if ui.segmented(&mut mode).small().children(|g| {
-                                    g.item(ThemeMode::System, "跟随系统");
-                                    g.item(ThemeMode::Light, "浅色");
-                                    g.item(ThemeMode::Dark, "深色");
-                                }) {
-                                    self.settings_draft.theme_mode = mode;
-                                    dirty = true;
-                                }
-                            });
+                        if self.settings_draft.panel_style != PanelStyle::PureWhite {
+                            ui.row()
+                                .style(
+                                    Style::row()
+                                        .w_fill()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(10.0),
+                                )
+                                .children(|ui| {
+                                    ui.text("主题颜色").text_color(p.t1);
+                                    let mut mode = self.settings_draft.theme_mode;
+                                    if ui.segmented(&mut mode).small().children(|g| {
+                                        g.item(ThemeMode::System, "跟随系统");
+                                        g.item(ThemeMode::Light, "浅色");
+                                        g.item(ThemeMode::Dark, "深色");
+                                    }) {
+                                        self.settings_draft.theme_mode = mode;
+                                        dirty = true;
+                                    }
+                                });
+                        }
                         ui.row()
                             .style(
                                 Style::row()
@@ -3258,8 +3598,16 @@ fn render_win_caption_buttons(ui: &mut Ui<'_>) {
     }
 }
 
+fn history_list_width(content_w: f32) -> f32 {
+    if content_w < 600.0 {
+        248.0
+    } else {
+        310.0
+    }
+}
+
 fn group_card_bg(p: InkPalette, style: PanelStyle, opacity: u8) -> Color {
-    if style == PanelStyle::Inkstone && opacity < MAX_WINDOW_OPACITY {
+    if style != PanelStyle::LiquidGlass && opacity < MAX_WINDOW_OPACITY {
         p.hover_wash
     } else {
         p.s2

@@ -58,6 +58,24 @@ pub fn ink_palette() -> InkPalette {
     }
 }
 
+pub fn pure_white_palette() -> InkPalette {
+    InkPalette {
+        s1: Color::hex(0xf4f4f5),
+        s2: Color::hex(0xfafafa),
+        s3: Color::hex(0xffffff),
+        s4: Color::hex(0xffffff),
+        t1: Color::hex(0x111113),
+        t2: Color::hex(0x52525b),
+        t3: Color::hex(0x8e8e93),
+        zhu: Color::hex(0x18181b),
+        zhu_wash: Color::hex(0x18181b).alpha(0.075),
+        hover_wash: Color::hex(0x18181b).alpha(0.04),
+        pine: Color::hex(0x16a34a),
+        danger: Color::hex(0xdc2626),
+        danger_wash: Color::hex(0xdc2626).alpha(0.08),
+    }
+}
+
 pub fn palette_for(is_dark: bool) -> InkPalette {
     if is_dark {
         ink_palette()
@@ -116,6 +134,7 @@ pub fn palette_for_style(is_dark: bool, style: PanelStyle, opacity: f32) -> InkP
     let factor = clamp_opacity(opacity);
     let mut palette = match style {
         PanelStyle::Inkstone => palette_for(is_dark),
+        PanelStyle::PureWhite => pure_white_palette(),
         PanelStyle::LiquidGlass => {
             if is_dark {
                 glass_ink_palette()
@@ -144,6 +163,10 @@ pub fn themes_for_appearance(style: PanelStyle, mode: ThemeMode, opacity: f32) -
             paper_theme_with_opacity(factor),
             ink_theme_with_opacity(factor),
         ),
+        PanelStyle::PureWhite => {
+            let pure = pure_white_theme_with_opacity(factor);
+            return (pure.clone(), pure);
+        }
         PanelStyle::LiquidGlass => (
             glass_paper_theme_with_opacity(factor),
             glass_ink_theme_with_opacity(factor),
@@ -206,6 +229,52 @@ fn glass_ink_theme_with_opacity(opacity: f32) -> Theme {
     t.danger = p.danger;
     t.success = p.pine;
     t.shadow = Color::hex(0x000000).alpha(0.0);
+    t
+}
+
+pub fn pure_white_theme() -> Theme {
+    pure_white_theme_with_opacity(1.0)
+}
+
+fn pure_white_theme_with_opacity(opacity: f32) -> Theme {
+    let p = palette_for_style(false, PanelStyle::PureWhite, opacity);
+    let mut t = Theme::light();
+    t.background = if opacity < 1.0 {
+        Color::hex(0xffffff).alpha(0.0)
+    } else {
+        p.s3
+    };
+    // Keep popup/select/toast/slider-thumb surfaces opaque pure white.
+    t.surface = pure_white_palette().s3;
+    t.muted = p.s1;
+    t.foreground = p.t1;
+    t.muted_foreground = p.t3;
+    t.border = Color::hex(0x18181b).alpha(0.06);
+    t.border_strong = Color::hex(0x18181b).alpha(0.14);
+    t.accent = p.zhu;
+    t.accent_hover = Color::hex(0x27272a);
+    t.accent_active = p.zhu;
+    t.accent_foreground = Color::hex(0xffffff);
+    t.secondary = p.s1;
+    t.secondary_foreground = p.t2;
+    t.danger = p.danger;
+    t.danger_hover = p.danger;
+    t.danger_active = p.danger;
+    t.danger_foreground = Color::hex(0xffffff);
+    t.success = p.pine;
+    t.ring = p.zhu.alpha(0.35);
+    t.selection = p.zhu_wash;
+    t.shadow = if opacity < 1.0 {
+        Color::hex(0x000000).alpha(0.0)
+    } else {
+        Color::hex(0x18181b).alpha(0.06)
+    };
+    t.radius_sm = 5.0;
+    t.radius = 8.0;
+    t.radius_lg = 12.0;
+    t.row_height = 50.0;
+    t.control_height_sm = 26.0;
+    t.control_height = 30.0;
     t
 }
 
@@ -325,5 +394,11 @@ mod tests {
         let p = palette_for_style(false, PanelStyle::Inkstone, 0.5);
         assert!((p.s2.a - 0.5).abs() < 1e-4);
         assert_eq!(p.t1.a, 1.0);
+        let (pw_l, pw_d) = themes_for_appearance(PanelStyle::PureWhite, ThemeMode::Dark, 1.0);
+        assert!(!pw_l.is_dark() && !pw_d.is_dark());
+        assert_eq!(pw_l.surface, Color::hex(0xffffff));
+        let (pw_t, _) = themes_for_appearance(PanelStyle::PureWhite, ThemeMode::System, 0.65);
+        assert_eq!(pw_t.background.a, 0.0);
+        assert_eq!(pw_t.surface.a, 1.0);
     }
 }

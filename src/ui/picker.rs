@@ -53,7 +53,6 @@ pub struct PickerState {
     pub total_count: usize,
     pub selected_index: usize,
     pub show_preview: bool,
-    pub preview_auto_opened: bool,
     pub preview_detail: Option<ItemDetail>,
     pub preview_bitmap: Option<Bitmap>,
     pub configured: bool,
@@ -95,7 +94,6 @@ impl PickerState {
             total_count: 0,
             selected_index: 0,
             show_preview: false,
-            preview_auto_opened: false,
             preview_detail: None,
             preview_bitmap: None,
             configured: false,
@@ -115,16 +113,10 @@ impl PickerState {
     }
 
     fn sync_filter_preview(&mut self, show_image_preview: bool) {
-        if self.filter == FilterKind::Image && show_image_preview {
-            if !self.show_preview {
-                self.show_preview = true;
-                self.preview_auto_opened = true;
-            }
-        } else if self.preview_auto_opened
-            || (!show_image_preview && self.filter == FilterKind::Image)
-        {
+        // Preview drawer stays closed by default across all filters (including Image) and opens
+        // only on explicit user toggle; close any open drawer if image preview is disabled.
+        if !show_image_preview && self.filter == FilterKind::Image && self.show_preview {
             self.show_preview = false;
-            self.preview_auto_opened = false;
             self.preview_bitmap = None;
             self.preview_detail = None;
         }
@@ -180,12 +172,22 @@ impl PickerState {
             quota_warning,
         } = ctx;
         let is_glass = panel_style == PanelStyle::LiquidGlass;
+        let effective_mode = if panel_style == PanelStyle::PureWhite {
+            ThemeMode::Light
+        } else {
+            theme_mode
+        };
         let opacity =
             f32::from(window_opacity.clamp(MIN_WINDOW_OPACITY, MAX_WINDOW_OPACITY)) / 100.0;
         let is_translucent = is_glass || window_opacity < MAX_WINDOW_OPACITY;
         if let Ok(handle) = ui.window_handle() {
             if !self.configured {
-                platform::configure_picker_window(handle.as_raw(), is_glass, opacity, theme_mode);
+                platform::configure_picker_window(
+                    handle.as_raw(),
+                    is_glass,
+                    opacity,
+                    effective_mode,
+                );
                 self.configured = true;
             }
             if let Some(origin) = platform::window_origin(handle.as_raw()) {
@@ -270,7 +272,6 @@ impl PickerState {
             } else if ui.take_key(Key::Escape) {
                 if self.show_preview {
                     self.show_preview = false;
-                    self.preview_auto_opened = false;
                     self.preview_bitmap = None;
                     self.preview_detail = None;
                 } else {
@@ -313,7 +314,6 @@ impl PickerState {
                     // Image preview disabled in settings.
                 } else {
                     self.show_preview = !self.show_preview;
-                    self.preview_auto_opened = false;
                     if self.show_preview {
                         if let Some(id) = self.selected_id() {
                             action = PickerAction::RequestPreview { id };

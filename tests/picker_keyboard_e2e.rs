@@ -187,21 +187,22 @@ fn picker_arrows_enter_filter_and_space_work_while_search_input_autofocused() {
         "Image rows without thumb_path must still trigger on-demand thumbnail rebuild"
     );
 
-    // Switching to FilterKind::Image must auto-open preview, and switching away auto-closes it.
+    // Switching to FilterKind::Image must keep the bottom preview drawer closed by default;
+    // pressing Space manually toggles it open and Esc closes it.
     app.picker.show_preview = false;
-    app.picker.preview_auto_opened = false;
     app.picker.filter = FilterKind::Text;
     ctx.input.push_shortcut(Shortcut::command(Key::Right));
     ctx.frame(&mut target, &mut app);
     assert_eq!(app.picker.filter, FilterKind::Image);
-    assert!(app.picker.show_preview);
-    assert!(app.picker.preview_auto_opened);
-
-    ctx.input.push_shortcut(Shortcut::command(Key::Right));
-    ctx.frame(&mut target, &mut app);
-    assert_eq!(app.picker.filter, FilterKind::File);
     assert!(!app.picker.show_preview);
-    assert!(!app.picker.preview_auto_opened);
+
+    ctx.input.push_key(Key::Space);
+    ctx.frame(&mut target, &mut app);
+    assert!(app.picker.show_preview);
+
+    ctx.input.push_key(Key::Escape);
+    ctx.frame(&mut target, &mut app);
+    assert!(!app.picker.show_preview);
 
     // Clearing list via apply_page must drop preview state immediately.
     app.picker.show_preview = true;

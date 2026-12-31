@@ -166,18 +166,28 @@ impl StickerPickerState {
         waker: Option<&cpui::Waker>,
     ) -> StickerPickerAction {
         let is_glass = panel_style == PanelStyle::LiquidGlass;
+        let effective_mode = if panel_style == PanelStyle::PureWhite {
+            ThemeMode::Light
+        } else {
+            theme_mode
+        };
         let opacity =
             f32::from(window_opacity.clamp(MIN_WINDOW_OPACITY, MAX_WINDOW_OPACITY)) / 100.0;
         let is_translucent = is_glass || window_opacity < MAX_WINDOW_OPACITY;
-        let panel_bg = if panel_style == PanelStyle::Inkstone && window_opacity < MAX_WINDOW_OPACITY
-        {
-            p_ink_panel_bg(ui.theme().is_dark(), opacity)
-        } else {
-            palette_for_style(ui.theme().is_dark(), panel_style, opacity).s1
-        };
+        let panel_bg =
+            if panel_style != PanelStyle::LiquidGlass && window_opacity < MAX_WINDOW_OPACITY {
+                p_solid_panel_bg(ui.theme().is_dark(), panel_style, opacity)
+            } else {
+                palette_for_style(ui.theme().is_dark(), panel_style, opacity).s1
+            };
         if let Ok(handle) = ui.window_handle() {
             if !self.configured {
-                platform::configure_picker_window(handle.as_raw(), is_glass, opacity, theme_mode);
+                platform::configure_picker_window(
+                    handle.as_raw(),
+                    is_glass,
+                    opacity,
+                    effective_mode,
+                );
                 if let Some(w) = waker {
                     platform::install_sticker_esc_dismiss(
                         handle.as_raw(),
@@ -520,8 +530,8 @@ impl StickerPickerState {
     }
 }
 
-fn p_ink_panel_bg(is_dark: bool, opacity: f32) -> Color {
-    palette_for_style(is_dark, PanelStyle::Inkstone, opacity).hover_wash
+fn p_solid_panel_bg(is_dark: bool, style: PanelStyle, opacity: f32) -> Color {
+    palette_for_style(is_dark, style, opacity).hover_wash
 }
 
 fn render_pack_tabs(

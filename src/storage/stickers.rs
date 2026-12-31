@@ -708,6 +708,67 @@ impl StickerStore {
         Ok(())
     }
 
+    pub fn move_many_to_pack(&self, ids: &[i64], pack_id: i64) -> Result<usize, String> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut g = self.lock_inner();
+        let tx = g
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("开启批量移动事务失败: {e}"))?;
+        let exists: i64 = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sticker_packs WHERE id = ?1)",
+                params![pack_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("检查目标分组失败: {e}"))?;
+        if exists == 0 {
+            return Err("目标分组不存在".to_string());
+        }
+        let mut moved = 0usize;
+        {
+            let mut stmt = tx
+                .prepare("UPDATE stickers SET pack_id = ?1 WHERE id = ?2")
+                .map_err(|e| format!("准备批量移动失败: {e}"))?;
+            for &id in ids {
+                moved += stmt
+                    .execute(params![pack_id, id])
+                    .map_err(|e| format!("移动表情 {id} 失败: {e}"))?;
+            }
+        }
+        tx.commit()
+            .map_err(|e| format!("提交批量移动事务失败: {e}"))?;
+        Ok(moved)
+    }
+
+    pub fn update_many_labels(&self, ids: &[i64], label: &str) -> Result<usize, String> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let clean = sanitize_label(label);
+        let mut g = self.lock_inner();
+        let tx = g
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("开启批量备注事务失败: {e}"))?;
+        let mut updated = 0usize;
+        {
+            let mut stmt = tx
+                .prepare("UPDATE stickers SET label = ?1 WHERE id = ?2")
+                .map_err(|e| format!("准备批量更新备注失败: {e}"))?;
+            for &id in ids {
+                updated += stmt
+                    .execute(params![&clean, id])
+                    .map_err(|e| format!("更新表情 {id} 备注失败: {e}"))?;
+            }
+        }
+        tx.commit()
+            .map_err(|e| format!("提交批量备注事务失败: {e}"))?;
+        Ok(updated)
+    }
+
     pub fn delete_sticker(&self, id: i64) -> Result<bool, String> {
         let g = self.lock_inner();
         let files: Option<(String, String)> = g
@@ -728,6 +789,48 @@ impl StickerStore {
         let _ = fs::remove_file(g.blobs_dir.join(blob_rel));
         let _ = fs::remove_file(g.thumbs_dir.join(thumb_rel));
         Ok(true)
+    }
+
+    pub fn delete_many_stickers(&self, ids: &[i64]) -> Result<usize, String> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut g = self.lock_inner();
+        let mut to_remove: Vec<(String, String)> = Vec::with_capacity(ids.len());
+        let mut deleted = 0usize;
+        {
+            let tx = g
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| format!("开启批量删除事务失败: {e}"))?;
+            {
+                let mut select_stmt = tx
+                    .prepare("SELECT blob_rel, thumb_rel FROM stickers WHERE id = ?1")
+                    .map_err(|e| format!("准备查询待删表情失败: {e}"))?;
+                let mut del_stmt = tx
+                    .prepare("DELETE FROM stickers WHERE id = ?1")
+                    .map_err(|e| format!("准备批量删除失败: {e}"))?;
+                for &id in ids {
+                    let files: Option<(String, String)> = select_stmt
+                        .query_row(params![id], |r| Ok((r.get(0)?, r.get(1)?)))
+                        .optional()
+                        .map_err(|e| format!("查询待删表情 {id} 失败: {e}"))?;
+                    if let Some(pair) = files {
+                        deleted += del_stmt
+                            .execute(params![id])
+                            .map_err(|e| format!("删除表情 {id} 失败: {e}"))?;
+                        to_remove.push(pair);
+                    }
+                }
+            }
+            tx.commit()
+                .map_err(|e| format!("提交批量删除事务失败: {e}"))?;
+        }
+        for (blob_rel, thumb_rel) in to_remove {
+            let _ = fs::remove_file(g.blobs_dir.join(blob_rel));
+            let _ = fs::remove_file(g.thumbs_dir.join(thumb_rel));
+        }
+        Ok(deleted)
     }
 
     pub fn blob_path(&self, blob_rel: &str) -> PathBuf {

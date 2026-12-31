@@ -1501,12 +1501,14 @@ impl CliplyApp {
         match self.store.update_settings(next.clone()) {
             Ok(saved) => {
                 let style_changed = saved.panel_style != prev.panel_style;
+                let glass_changed = (saved.panel_style == PanelStyle::LiquidGlass)
+                    != (prev.panel_style == PanelStyle::LiquidGlass);
                 let transparency_changed = Self::manager_uses_transparent_window(&saved)
                     != Self::manager_uses_transparent_window(&prev);
-                let reopen_manager = style_changed || transparency_changed;
+                let reopen_manager = glass_changed || transparency_changed;
                 let theme_changed = saved.theme_mode != prev.theme_mode;
                 let opacity_changed = saved.window_opacity != prev.window_opacity;
-                let appearance_changed = theme_changed || opacity_changed;
+                let appearance_changed = style_changed || theme_changed || opacity_changed;
                 let font_changed = saved.custom_font != prev.custom_font;
                 let tray_changed = saved.paused != prev.paused
                     || saved.skipped_update_version != prev.skipped_update_version;
@@ -2440,7 +2442,10 @@ impl App for CliplyApp {
                         );
                         ui.set_themes(light, dark);
                         if let Ok(handle) = ui.window_handle() {
-                            platform::set_window_appearance(handle.as_raw(), saved.theme_mode);
+                            platform::set_window_appearance(
+                                handle.as_raw(),
+                                saved.effective_theme_mode(),
+                            );
                             platform::set_window_opacity(
                                 handle.as_raw(),
                                 saved.panel_style == PanelStyle::LiquidGlass,
