@@ -5,12 +5,26 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 LOCAL_ONLY=0
+SKIP_NOTARIZE=0
+NOTARY_PROFILE="${NOTARY_PROFILE:-cliply-notary}"
 TARGET=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --local)
       LOCAL_ONLY=1
       shift
+      ;;
+    --skip-notarize)
+      SKIP_NOTARIZE=1
+      shift
+      ;;
+    --notary-profile)
+      NOTARY_PROFILE="${2:-}"
+      if [[ -z "$NOTARY_PROFILE" ]]; then
+        echo "Error: --notary-profile requires a keychain profile name" >&2
+        exit 1
+      fi
+      shift 2
       ;;
     --target)
       TARGET="${2:-}"
@@ -171,11 +185,28 @@ fi
 
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
+
+if [[ -n "$SIGN_IDENTITY" && "$SKIP_NOTARIZE" -eq 0 ]]; then
+  APP_ZIP="$STAGE/Cliply-app.zip"
+  echo "Submitting $APP for notarization (profile: $NOTARY_PROFILE)..."
+  ditto -c -k --keepParent "$APP" "$APP_ZIP"
+  xcrun notarytool submit "$APP_ZIP" --keychain-profile "$NOTARY_PROFILE" --wait
+  xcrun stapler staple "$APP"
+  rm -f "$APP_ZIP"
+fi
+
 cp -R "$APP" "$STAGE/"
 ln -s /Applications "$STAGE/Applications"
 hdiutil create -volname "Cliply" -srcfolder "$STAGE" -ov -format UDZO "$DMG" -quiet
 if [[ -n "$SIGN_IDENTITY" ]]; then
   codesign --force --sign "$SIGN_IDENTITY" --timestamp "$DMG"
+  if [[ "$SKIP_NOTARIZE" -eq 0 ]]; then
+    echo "Submitting $DMG for notarization (profile: $NOTARY_PROFILE)..."
+    xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY_PROFILE" --wait
+    xcrun stapler staple "$DMG"
+    xcrun stapler validate "$APP"
+    xcrun stapler validate "$DMG"
+  fi
 fi
 echo "Packaged: $APP"
 echo "Packaged: $DMG"
