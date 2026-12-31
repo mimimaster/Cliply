@@ -36,7 +36,8 @@ Built with **Rust + CPUI** pure-CPU native rendering — no Electron, no WebView
 - **Bounded Low Memory**: Large images and long text (`> 256 KiB`) stay on disk; history and stickers share a strict `2 MiB` thumbnail cache (`2.1 MB` idle on Windows, `13 MB` on macOS). macOS uses fd-backed lazy pasteboard delivery for PNGs and animated GIFs.
 - **Instant Search**: SQLite WAL + `64K`-bounded FTS5 trigram supporting up to `1,000,000` items (`0.5 ms` on 100k rows).
 - **Local Stickers & Extension (macOS Optional)**: Lazily opened local sticker DB (zero idle overhead when unused), responsive grid with batch move/label/delete and drag-and-drop import, streaming AVFoundation MP4-to-GIF (`<= 20 MB`), Finder Quick Action, and Chromium right-click extension.
-- **Privacy & Low Noise**: Ignores password managers by default, one-click pause/clear, and Quick Picker's image preview drawer stays collapsed by default (`Space` to toggle).
+- **Privacy & Low Noise**: Ignores password managers by default, one-click pause/clear, and a quick search-bar toggle for list image thumbnails (`Space` still opens on-demand preview).
+- **Universal Import/Export & Onboarding**: Supports `cliply.exchange.v1` JSON template export, dry-run import with deduplication, and optional image export; fresh installs open a minimal 3-step onboarding flow.
 
 ---
 
@@ -51,7 +52,7 @@ Download the macOS `.dmg`, Windows `.zip`, or Linux `.tar.gz` (extract and run `
 | Quick Picker / Manager Window | `⌘⇧V` / `⌘⌥V` (or `⌘,`) | `Ctrl+Shift+V` / `Ctrl+Alt+V` (or `Ctrl+,`) |
 | Paste / Plain Text / Copy Only | `Enter` / `⇧Enter` / `⌥Enter` | `Enter` / `Shift+Enter` / `Alt+Enter` |
 | Paste item 1–9 | `⌘1–9` | `Ctrl+1–9` |
-| Preview / Filter / Pin / Delete | `Space` / `⌘←→` / `⌘P` / `⌘⌫` | `Space` / `Ctrl+←→` / `Ctrl+P` / `Ctrl+⌫` |
+| Preview / Filter / Favorite / Delete | `Space` / `⌘←→` / `⌘P` / `⌘⌫` | `Space` / `Ctrl+←→` / `Ctrl+P` / `Ctrl+⌫` |
 | Toggle Auto-Paste / Plain Default | `⌘M` / `⌘T` | `Ctrl+M` / `Ctrl+T` |
 | Sticker Picker / Save History Image (macOS) | `⌘⇧E` / `⌘E` (custom quick-save in Settings) | — |
 | Manager Sidebar Tabs | `⌘1–6` | `Ctrl+1–5` |
