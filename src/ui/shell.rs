@@ -306,7 +306,9 @@ pub struct CliplyApp {
     shortcuts: Option<GlobalShortcuts>,
     registered_picker_chord: Option<String>,
     registered_manager_chord: Option<String>,
+    #[cfg(target_os = "macos")]
     registered_sticker_chord: Option<String>,
+    #[cfg(target_os = "macos")]
     registered_quick_save_sticker_chord: Option<String>,
     picker_chord_id: Option<Shortcut>,
     manager_chord_id: Option<Shortcut>,
@@ -360,7 +362,9 @@ impl CliplyApp {
             shortcuts: None,
             registered_picker_chord: None,
             registered_manager_chord: None,
+            #[cfg(target_os = "macos")]
             registered_sticker_chord: None,
+            #[cfg(target_os = "macos")]
             registered_quick_save_sticker_chord: None,
             picker_chord_id: None,
             manager_chord_id: None,
