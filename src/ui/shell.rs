@@ -31,7 +31,10 @@ use crate::ui::sticker_picker::{
     StickerPickerAction, StickerPickerState, STICKER_PICKER_HEIGHT, STICKER_PICKER_WIDTH,
 };
 use crate::ui::theme::themes_for_appearance;
-use crate::update::{self, UpdateCheckState, UpdateInfo, CURRENT_VERSION};
+use crate::update::{
+    self, PreparedUpdate, UpdateCheckState, UpdateInfo, UpdateInstallError, UpdateInstallStage,
+    CURRENT_VERSION,
+};
 
 const PICKER_PAGE_SIZE: usize = 200;
 const MANAGER_PAGE_SIZE: usize = 200;
@@ -79,6 +82,13 @@ enum BgEvent {
         manual: bool,
         checked_at_ms: i64,
         result: Result<Option<UpdateInfo>, String>,
+    },
+    UpdateInstallProgress {
+        stage: UpdateInstallStage,
+    },
+    UpdateInstallReady {
+        info: UpdateInfo,
+        result: Result<PreparedUpdate, UpdateInstallError>,
     },
     StickerImported {
         notify_os: bool,
@@ -345,6 +355,9 @@ pub struct CliplyApp {
     sync: Option<SyncController>,
     update_state: UpdateCheckState,
     update_checking: bool,
+    update_installing: bool,
+    update_cancel: Option<Arc<AtomicBool>>,
+    pending_apply_update: Option<(UpdateInfo, PreparedUpdate)>,
 }
 
 impl CliplyApp {
@@ -399,13 +412,16 @@ impl CliplyApp {
             sync: None,
             update_state: UpdateCheckState::Idle,
             update_checking: false,
+            update_installing: false,
+            update_cancel: None,
+            pending_apply_update: None,
         }
     }
 
     fn visible_update_version(&self) -> Option<&str> {
         let skipped = self.store.settings().skipped_update_version;
         match &self.update_state {
-            UpdateCheckState::Available(info)
+            UpdateCheckState::Available(info) | UpdateCheckState::Installing { info, .. }
                 if skipped.as_deref() != Some(info.version.as_str()) =>
             {
                 Some(info.version.as_str())
@@ -425,7 +441,7 @@ impl CliplyApp {
     }
 
     fn trigger_update_check(&mut self, manual: bool, delay: Duration) {
-        if self.update_checking {
+        if self.update_checking || self.update_installing {
             return;
         }
         let Some(waker) = self.waker.clone() else {
@@ -465,6 +481,128 @@ impl CliplyApp {
                 });
                 waker.wake();
             });
+    }
+
+    fn trigger_update_install(&mut self) {
+        if self.update_installing {
+            return;
+        }
+        let info = match &self.update_state {
+            UpdateCheckState::Available(info) => info.clone(),
+            _ => return,
+        };
+        if !info.supports_in_app_update() {
+            if let Err(err) = platform::open_url(&info.release_url) {
+                if let Some(m) = self.manager.as_mut() {
+                    m.toast_message = Some(format!("打开下载页失败：{err}"));
+                }
+            }
+            return;
+        }
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        let total = info.asset.as_ref().map(|a| a.size).unwrap_or(0);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.update_installing = true;
+        self.update_cancel = Some(Arc::clone(&cancel));
+        self.update_state = UpdateCheckState::Installing {
+            info: info.clone(),
+            stage: UpdateInstallStage::Downloading {
+                downloaded: 0,
+                total,
+            },
+        };
+        if let Some(m) = self.manager.as_mut() {
+            m.update_state = self.update_state.clone();
+        }
+        let tx = self.tx.clone();
+        let spawn_res = thread::Builder::new()
+            .name("cliply-update-dl".to_string())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let tx_stage = tx.clone();
+                let waker_stage = waker.clone();
+                let result = update::download_and_prepare_update(&info, &cancel, move |stage| {
+                    let _ = tx_stage.send(BgEvent::UpdateInstallProgress { stage });
+                    waker_stage.wake();
+                });
+                let _ = tx.send(BgEvent::UpdateInstallReady { info, result });
+                waker.wake();
+            });
+        if let Err(err) = spawn_res {
+            self.update_installing = false;
+            self.update_cancel = None;
+            if let UpdateCheckState::Installing { info, .. } = self.update_state.clone() {
+                self.update_state = UpdateCheckState::Available(info);
+            }
+            if let Some(m) = self.manager.as_mut() {
+                m.update_state = self.update_state.clone();
+                m.toast_message = Some(format!("启动更新线程失败：{err}"));
+            }
+        }
+    }
+
+    fn cancel_update_install(&mut self) {
+        if let Some(flag) = self.update_cancel.as_ref() {
+            flag.store(true, Ordering::Release);
+            if let Some(m) = self.manager.as_mut() {
+                m.toast_message = Some("正在取消更新下载…".to_string());
+            }
+        }
+    }
+
+    fn apply_prepared_update_and_quit(
+        &mut self,
+        app: &mut AppControl<'_>,
+        info: UpdateInfo,
+        prepared: PreparedUpdate,
+    ) {
+        self.update_state = UpdateCheckState::Installing {
+            info: info.clone(),
+            stage: UpdateInstallStage::Restarting,
+        };
+        if let Some(m) = self.manager.as_mut() {
+            m.update_state = self.update_state.clone();
+        }
+        let prev_guard = self.instance_guard.take();
+        drop(prev_guard);
+
+        match update::apply_prepared_update_and_relaunch(prepared) {
+            Ok(()) => {
+                self.running.store(false, Ordering::Release);
+                if let Some(mut ctrl) = self.sync.take() {
+                    ctrl.stop_all();
+                }
+                if let Some(worker) = self.media_worker.as_ref() {
+                    worker.stop();
+                }
+                self.tray = None;
+                self.shortcuts = None;
+                app.quit();
+            }
+            Err(err) => {
+                if let Ok(AcquireOutcome::Primary(mut guard)) =
+                    acquire_single_instance(self.store.data_dir(), None)
+                {
+                    let tx = self.tx.clone();
+                    guard.start_listener(
+                        move |cmd| {
+                            let _ = tx.send(BgEvent::RemoteCommand(cmd));
+                        },
+                        app.waker(),
+                    );
+                    self.instance_guard = Some(guard);
+                }
+                self.update_installing = false;
+                self.update_cancel = None;
+                self.update_state = UpdateCheckState::Available(info);
+                if let Some(m) = self.manager.as_mut() {
+                    m.update_state = self.update_state.clone();
+                    m.toast_message = Some(format!("安装更新失败：{err}"));
+                }
+            }
+        }
     }
 
     fn ensure_sync_controller(&mut self) -> &mut SyncController {
@@ -1710,6 +1848,9 @@ impl App for CliplyApp {
                         }
                     }
                     TrayEvent::Quit => {
+                        if let Some(flag) = self.update_cancel.as_ref() {
+                            flag.store(true, Ordering::Release);
+                        }
                         self.running.store(false, Ordering::Release);
                         if let Some(mut ctrl) = self.sync.take() {
                             ctrl.stop_all();
@@ -1959,6 +2100,40 @@ impl App for CliplyApp {
                         }
                     }
                 }
+                BgEvent::UpdateInstallProgress { stage } => {
+                    if let UpdateCheckState::Installing { info, .. } = &self.update_state {
+                        self.update_state = UpdateCheckState::Installing {
+                            info: info.clone(),
+                            stage,
+                        };
+                        if let Some(m) = self.manager.as_mut() {
+                            m.update_state = self.update_state.clone();
+                        }
+                    }
+                }
+                BgEvent::UpdateInstallReady { info, result } => {
+                    self.update_installing = false;
+                    self.update_cancel = None;
+                    match result {
+                        Ok(prepared) => {
+                            self.pending_apply_update = Some((info, prepared));
+                        }
+                        Err(UpdateInstallError::Cancelled) => {
+                            self.update_state = UpdateCheckState::Available(info);
+                            if let Some(m) = self.manager.as_mut() {
+                                m.update_state = self.update_state.clone();
+                                m.toast_message = Some("已取消更新下载".to_string());
+                            }
+                        }
+                        Err(UpdateInstallError::Message(err)) => {
+                            self.update_state = UpdateCheckState::Available(info);
+                            if let Some(m) = self.manager.as_mut() {
+                                m.update_state = self.update_state.clone();
+                                m.toast_message = Some(format!("应用内更新失败：{err}"));
+                            }
+                        }
+                    }
+                }
                 BgEvent::StickerImported { notify_os, result } => {
                     self.refresh_stickers_views();
                     let msg = match result {
@@ -1977,6 +2152,11 @@ impl App for CliplyApp {
         if need_refresh {
             self.refresh_picker();
             self.refresh_manager();
+        }
+
+        if let Some((info, prepared)) = self.pending_apply_update.take() {
+            self.apply_prepared_update_and_quit(app, info, prepared);
+            return;
         }
 
         if self.pending_relaunch_to_settings {
@@ -2763,6 +2943,12 @@ impl App for CliplyApp {
                 }
                 ManagerAction::CheckUpdates => {
                     self.trigger_update_check(true, Duration::ZERO);
+                }
+                ManagerAction::StartUpdateInstall => {
+                    self.trigger_update_install();
+                }
+                ManagerAction::CancelUpdateInstall => {
+                    self.cancel_update_install();
                 }
                 ManagerAction::OpenUpdateRelease(url) => {
                     if let Err(err) = platform::open_url(&url) {

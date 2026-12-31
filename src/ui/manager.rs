@@ -23,7 +23,7 @@ use crate::ui::shared::{
     status_banner,
 };
 use crate::ui::theme::{palette_for_style, InkPalette};
-use crate::update::{UpdateCheckState, CURRENT_VERSION};
+use crate::update::{UpdateCheckState, UpdateInstallStage, CURRENT_VERSION};
 
 pub const MANAGER_WIDTH: f64 = 860.0;
 pub const MANAGER_HEIGHT: f64 = 580.0;
@@ -101,6 +101,8 @@ pub enum ManagerAction {
     SyncDisablePassword,
     SyncClearCloud,
     CheckUpdates,
+    StartUpdateInstall,
+    CancelUpdateInstall,
     OpenUpdateRelease(String),
     SkipUpdateVersion(String),
 }
@@ -334,7 +336,7 @@ impl ManagerState {
 
     fn has_visible_update(&self) -> bool {
         match &self.update_state {
-            UpdateCheckState::Available(info) => {
+            UpdateCheckState::Available(info) | UpdateCheckState::Installing { info, .. } => {
                 self.settings_draft.skipped_update_version.as_deref() != Some(info.version.as_str())
             }
             _ => false,
@@ -3195,6 +3197,43 @@ impl ManagerState {
                                                 p.zhu
                                             });
                                         }
+                                        UpdateCheckState::Installing { info, stage } => {
+                                            let status = match *stage {
+                                                UpdateInstallStage::Downloading {
+                                                    downloaded,
+                                                    total,
+                                                } => {
+                                                    if total > 0 {
+                                                        let pct = ((downloaded as f64
+                                                            / total as f64)
+                                                            * 100.0)
+                                                            .clamp(0.0, 100.0);
+                                                        format!(
+                                                            "正在下载 v{} · {} / {} ({pct:.0}%)",
+                                                            info.version,
+                                                            format_bytes(downloaded),
+                                                            format_bytes(total),
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "正在下载 v{} · {}",
+                                                            info.version,
+                                                            format_bytes(downloaded),
+                                                        )
+                                                    }
+                                                }
+                                                UpdateInstallStage::Verifying => {
+                                                    format!("正在校验 v{} 完整性…", info.version)
+                                                }
+                                                UpdateInstallStage::Installing => {
+                                                    format!("正在准备安装 v{}…", info.version)
+                                                }
+                                                UpdateInstallStage::Restarting => {
+                                                    format!("正在替换并重启到 v{}…", info.version)
+                                                }
+                                            };
+                                            ui.text(status).text_sm().text_color(p.zhu);
+                                        }
                                         UpdateCheckState::Failed(err) => {
                                             ui.text(err.as_str()).text_sm().text_color(p.danger);
                                         }
@@ -3202,6 +3241,11 @@ impl ManagerState {
                                 });
                                 if matches!(update_state, UpdateCheckState::Checking) {
                                     ui.text("检查中…").text_sm().text_color(p.t3);
+                                } else if matches!(
+                                    update_state,
+                                    UpdateCheckState::Installing { .. }
+                                ) {
+                                    ui.text("更新中…").text_sm().text_color(p.t3);
                                 } else if ui
                                     .button("检查更新")
                                     .icon(IconName::Refresh)
@@ -3224,10 +3268,12 @@ impl ManagerState {
 
                         if let UpdateCheckState::Available(info) = &update_state {
                             let is_skipped = skipped_ver.as_deref() == Some(info.version.as_str());
+                            let can_in_app = info.supports_in_app_update();
                             ui.row()
                                 .style(
                                     Style::row()
                                         .w_fill()
+                                        .flex_wrap()
                                         .p(10.0)
                                         .items_center()
                                         .justify_between()
@@ -3236,18 +3282,20 @@ impl ManagerState {
                                         .rounded(8.0),
                                 )
                                 .children(|ui| {
-                                    ui.column().style(Style::column().gap(2.0)).children(|ui| {
-                                        ui.text(format!("新版本 {}", info.tag_name))
-                                            .font_medium()
-                                            .text_color(p.t1);
-                                        if !info.summary.is_empty() {
-                                            ui.text(info.summary.as_str())
-                                                .text_sm()
-                                                .text_color(p.t2);
-                                        }
-                                    });
+                                    ui.column()
+                                        .style(Style::column().min_w(180.0).gap(2.0))
+                                        .children(|ui| {
+                                            ui.text(format!("新版本 {}", info.tag_name))
+                                                .font_medium()
+                                                .text_color(p.t1);
+                                            if !info.summary.is_empty() {
+                                                ui.text(info.summary.as_str())
+                                                    .text_sm()
+                                                    .text_color(p.t2);
+                                            }
+                                        });
                                     ui.row()
-                                        .style(Style::row().items_center().gap(6.0))
+                                        .style(Style::row().flex_wrap().items_center().gap(6.0))
                                         .children(|ui| {
                                             if !is_skipped
                                                 && ui.button("跳过此版本").ghost().small().clicked()
@@ -3256,7 +3304,29 @@ impl ManagerState {
                                                     info.version.clone(),
                                                 );
                                             }
-                                            if ui
+                                            if can_in_app {
+                                                if ui
+                                                    .button("浏览器下载")
+                                                    .icon(IconName::ExternalLink)
+                                                    .icon_only()
+                                                    .ghost()
+                                                    .small()
+                                                    .clicked()
+                                                {
+                                                    action = ManagerAction::OpenUpdateRelease(
+                                                        info.release_url.clone(),
+                                                    );
+                                                }
+                                                if ui
+                                                    .button("立即更新")
+                                                    .icon(IconName::Download)
+                                                    .primary()
+                                                    .small()
+                                                    .clicked()
+                                                {
+                                                    action = ManagerAction::StartUpdateInstall;
+                                                }
+                                            } else if ui
                                                 .button("前往下载")
                                                 .icon(IconName::ExternalLink)
                                                 .primary()
@@ -3268,6 +3338,58 @@ impl ManagerState {
                                                 );
                                             }
                                         });
+                                });
+                        } else if let UpdateCheckState::Installing { info, stage } = &update_state {
+                            let progress_fraction: Option<f64> = match *stage {
+                                UpdateInstallStage::Downloading { downloaded, total }
+                                    if total > 0 =>
+                                {
+                                    Some((downloaded as f64 / total as f64).clamp(0.0, 1.0))
+                                }
+                                UpdateInstallStage::Downloading { .. }
+                                | UpdateInstallStage::Verifying
+                                | UpdateInstallStage::Installing
+                                | UpdateInstallStage::Restarting => None,
+                            };
+                            let can_cancel = matches!(
+                                stage,
+                                UpdateInstallStage::Downloading { .. }
+                                    | UpdateInstallStage::Verifying
+                            );
+                            ui.column()
+                                .style(
+                                    Style::column()
+                                        .w_fill()
+                                        .p(10.0)
+                                        .gap(8.0)
+                                        .bg(p.s3)
+                                        .rounded(8.0),
+                                )
+                                .children(|ui| {
+                                    ui.row()
+                                        .style(
+                                            Style::row()
+                                                .w_fill()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(8.0),
+                                        )
+                                        .children(|ui| {
+                                            ui.text(format!("正在更新至 {}", info.tag_name))
+                                                .font_medium()
+                                                .text_color(p.t1);
+                                            if can_cancel
+                                                && ui
+                                                    .button("取消")
+                                                    .icon(IconName::Close)
+                                                    .ghost()
+                                                    .small()
+                                                    .clicked()
+                                            {
+                                                action = ManagerAction::CancelUpdateInstall;
+                                            }
+                                        });
+                                    let _ = ui.progress(progress_fraction);
                                 });
                         }
                     });
