@@ -32,7 +32,7 @@ Built with **Rust + CPUI** pure-CPU native rendering — no Electron, no WebView
 
 ## Highlights
 
-- **Themes & Custom Fonts**: Switch between macOS 26 Liquid Glass / Windows 11 backdrop and solid Inkstone, Light/Dark/System themes, upload custom `.ttf`/`.otf`/`.ttc` UI fonts, and toggle image previews on/off.
+- **Themes, Opacity & Custom Fonts**: Switch between macOS 26 Liquid Glass / Windows 11 backdrop and solid Inkstone, adjust window opacity (`30%–100%`), collapse the sidebar, pick Light/Dark/System themes, upload custom `.ttf`/`.otf`/`.ttc` UI fonts, and toggle image previews on/off.
 - **Bounded Low Memory**: Original images and large texts (`> 256 KiB`) stay on disk; lists decode `96px` thumbnails on demand inside a strict `2 MiB` LRU cache and reclaim memory promptly after window close, clear, or large-paste bursts.
 - **Lazy Paste on macOS**: Copying image history uses `NSPasteboardItemDataProvider` backed by a read-only file descriptor instead of loading full PNGs into RAM.
 - **Instant Search at Scale**: SQLite WAL + `64K`-bounded FTS5 trigram indexing (zero large-text DB bloat) with up to `1,000,000` items and sub-millisecond search on 100k rows.
@@ -59,11 +59,33 @@ Download the macOS `.dmg`, Windows `.zip`, or Linux `.tar.gz` (`x86_64` / `arm64
 | Toggle preview | `Space` / `Tab` / `Option + Space` | `Space` / `Tab` / `Alt + Space` |
 | Switch filter | `Command + ←` / `→`, `Control + Tab` | `Ctrl + ←` / `→`, `Ctrl + Tab` |
 | Pin / unpin item | `Command + P` | `Ctrl + P` |
+| Save selected history image as sticker (macOS) | `Command + E` | — |
+| Open / Close Sticker Picker (macOS) | `Command + Shift + E` | — |
+| Save clipboard image as sticker (macOS) | `Command + Shift + S` | — |
 | Toggle auto-paste / copy only | `Command + M` | `Ctrl + M` |
 | Toggle original / plain text default | `Command + T` | `Ctrl + T` |
 | Delete selected unpinned item | `Command + Delete` / `Option + Delete` | `Ctrl + Backspace` / `Alt + Backspace` |
 | Open Manager Window | `Command + ,` | `Ctrl + ,` |
 | Collapse preview / close picker | `Esc` | `Esc` |
+
+Manager window sidebar shortcuts (macOS): `⌘1` History, `⌘2` Stickers, `⌘3` Storage, `⌘4` Settings, `⌘5` Privacy, `⌘6` Sync.
+
+---
+
+## Local Stickers & Browser Extension (macOS Optional)
+
+Local-only PNG and animated GIF sticker library (never synced to the cloud):
+
+- **Sticker Picker**: Press `Command + Shift + E` (or launch `cliply --stickers`) to open an IM-style `5×4` grid with pack tabs, label/keyword search, one-click paste, and `Esc` dismissal.
+- **Ways to Collect**:
+  - `Command + Shift + S` to save the current clipboard image/GIF immediately;
+  - `Command + E` on any image row inside the Quick Picker;
+  - Batch import, pack management, and label editing in the Manager window under **Stickers** (`⌘2`);
+  - Finder right-click Quick Action **添加到 Cliply 表情包** (`cliply --add-sticker`).
+- **Chromium Right-Click Extension** ([`personal/chrome-extension/`](./personal/chrome-extension/README.md)):
+  - Right-click any image, GIF, or overlay-wrapped animated video on sites like X/Twitter, Reddit, Discord, Weibo, Xiaohongshu, and Telegram Web to save directly into Cliply via Native Messaging (automatically converts short MP4 loops into real GIFs, `20 MB` limit).
+  - Bypasses X/Twitter's `contextmenu` hijack, falls back to in-page `fetch` for anti-hotlink media, and shows in-page toast notifications.
+  - Setup: install `Cliply.app` in `/Applications/`, run `./personal/install-local.sh` to register the Native Messaging Host and Finder Quick Action, then load `personal/chrome-extension/` as an unpacked extension in Chrome/Edge/Brave/Arc. See [`personal/chrome-extension/README.md`](./personal/chrome-extension/README.md) (Chinese) for details.
 
 ---
 

@@ -32,7 +32,7 @@
 
 ## 核心特性
 
-- **双外观与自定义字体**：支持 macOS 26 液态玻璃 / Windows 11 毛玻璃 / Inkstone 实色切换、浅色/深色/跟随系统、上传自定义字体（`.ttf` / `.otf` / `.ttc`）及图片预览开关。
+- **双外观、透明度与自定义字体**：支持 macOS 26 液态玻璃 / Windows 11 毛玻璃 / Inkstone 实色切换、窗口不透明度调节（`30%–100%`）、可收起侧边栏、浅色/深色/跟随系统、上传自定义字体（`.ttf` / `.otf` / `.ttc`）及图片预览开关。
 - **可控低内存**：图片与超长文本（`> 256 KiB`）原件外置落盘，列表仅按需解码 `96px` 缩略图，内存缓存硬上限 `2 MiB`；关窗、清空或大图突发后即刻回收内存。
 - **macOS 延迟粘贴**：复制历史图片通过 `NSPasteboardItemDataProvider` 持有只读 `fd` 按需交付，不把大图读入内存。
 - **毫秒级搜索与百万级容载**：SQLite WAL + `64K` 有界 FTS5 trigram 索引（消除大文本数据库膨胀），最高支持 `1,000,000` 条历史记录，10 万条库实测搜索 `0.5 ms`。
@@ -59,11 +59,33 @@
 | 展开 / 收起预览 | `Space` / `Tab` / `Option + Space` | `Space` / `Tab` / `Alt + Space` |
 | 切换分类筛选 | `Command + ←` / `→`、`Control + Tab` | `Ctrl + ←` / `→`、`Ctrl + Tab` |
 | 置顶 / 取消置顶 | `Command + P` | `Ctrl + P` |
+| 将选中历史图片存入表情包（macOS） | `Command + E` | — |
+| 打开 / 关闭表情包面板（macOS） | `Command + Shift + E` | — |
+| 秒收剪贴板图片为表情（macOS） | `Command + Shift + S` | — |
 | 切换自动粘贴 / 仅复制 | `Command + M` | `Ctrl + M` |
 | 切换原格式 / 默认纯文本 | `Command + T` | `Ctrl + T` |
 | 删除当前非置顶记录 | `Command + Delete` / `Option + Delete` | `Ctrl + Backspace` / `Alt + Backspace` |
 | 打开管理面板 | `Command + ,` | `Ctrl + ,` |
 | 收起预览 / 关闭弹窗 | `Esc` | `Esc` |
+
+管理面板侧栏快捷键（macOS）：`⌘1` 历史与置顶、`⌘2` 表情包、`⌘3` 存储与清理、`⌘4` 设置、`⌘5` 隐私与权限、`⌘6` 数据同步。
+
+---
+
+## 本地表情包与浏览器扩展（macOS 可选）
+
+仅存本机、不进入云同步，支持 PNG 与真 GIF 动图：
+
+- **表情包面板**：按 `Command + Shift + E`（或 `cliply --stickers`）呼出 IM 风格 `5×4` 网格，支持常用/全部分组切换、备注标签搜索与一键粘贴；按 `Esc` 收起。
+- **多种收藏方式**：
+  - `Command + Shift + S` 秒收当前剪贴板图片/GIF；
+  - 历史快选面板中选中图片按 `Command + E` 存入表情包；
+  - 管理面板「表情包」（`⌘2`）批量导入图片/GIF、新建/重命名分组及编辑搜索备注；
+  - Finder 右键图片 → 快速操作「添加到 Cliply 表情包」（调用 `cliply --add-sticker`）。
+- **Chromium 浏览器右键扩展**（[`personal/chrome-extension/`](./personal/chrome-extension/README.md)）：
+  - 在网页右键任意图片、GIF 或 X/Twitter、Reddit、Discord、微博、小红书、Telegram Web 等站点覆盖层内的动图视频，一键通过 Native Messaging 存入本地表情包（MP4 动图自动转为真 GIF，单文件上限 `20 MB`）。
+  - 绕过 X/Twitter 等站点的右键劫持，支持防盗链页面内回退下载及页内 Toast 通知。
+  - 安装步骤：先将构建好的 `Cliply.app` 放入 `/Applications/`，运行 `./personal/install-local.sh` 注册 Native Messaging Host 与 Finder 快速操作，再在 Chrome/Edge/Brave/Arc 开发者模式下加载 `personal/chrome-extension/`。详见 [`personal/chrome-extension/README.md`](./personal/chrome-extension/README.md)。
 
 ---
 
