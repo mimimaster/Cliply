@@ -165,7 +165,7 @@ pub fn themes_for_appearance(style: PanelStyle, mode: ThemeMode, opacity: f32) -
         ),
         PanelStyle::PureWhite => {
             let pure = pure_white_theme_with_opacity(factor);
-            return (pure.clone(), pure);
+            return (pure, pure);
         }
         PanelStyle::LiquidGlass => (
             glass_paper_theme_with_opacity(factor),

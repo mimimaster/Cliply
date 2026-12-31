@@ -205,11 +205,7 @@ impl ManagerState {
         }
     }
 
-    pub fn reload_stickers(
-        &mut self,
-        stickers: &StickerStore,
-        thumbs: &mut BoundedBitmapCache,
-    ) {
+    pub fn reload_stickers(&mut self, stickers: &StickerStore, thumbs: &mut BoundedBitmapCache) {
         self.sticker_loaded = true;
         self.sticker_packs = stickers.list_packs().unwrap_or_default();
         self.sticker_total_count = self.sticker_packs.iter().map(|p| p.count).sum();
@@ -373,9 +369,7 @@ impl ManagerState {
                             ),
                         ];
                         let conflict = others.iter().any(|(k, v)| {
-                            *k != target
-                                && !v.trim().is_empty()
-                                && v.eq_ignore_ascii_case(&text)
+                            *k != target && !v.trim().is_empty() && v.eq_ignore_ascii_case(&text)
                         });
                         if conflict {
                             self.toast_message =
@@ -733,9 +727,7 @@ impl ManagerState {
                                                 .size(15.0)
                                                 .text_color(p.zhu);
                                         }
-                                        ui.text(self.tab.title_zh())
-                                            .font_medium()
-                                            .text_color(p.t1);
+                                        ui.text(self.tab.title_zh()).font_medium().text_color(p.t1);
                                     });
                                 ui.row()
                                     .style(Style::row().items_center().gap(4.0))
@@ -855,14 +847,7 @@ impl ManagerState {
         // so the list's pinned right scrollbar sits cleanly in the outer 12px margin without
         // overlapping row pin icons.
         ui.column()
-            .style(
-                Style::column()
-                    .w(list_w)
-                    .h_fill()
-                    .pt(4.0)
-                    .gap(8.0)
-                    .bg(p.s2),
-            )
+            .style(Style::column().w(list_w).h_fill().pt(4.0).gap(8.0).bg(p.s2))
             .children(|ui| {
                 ui.column()
                     .style(Style::column().w_fill().px(12.0).gap(8.0))
@@ -1403,7 +1388,11 @@ impl ManagerState {
                             format!("共 {} 张", self.sticker_total_count)
                         })
                         .text_sm()
-                        .text_color(if batch_active { p.zhu } else { p.t3 });
+                        .text_color(if batch_active {
+                            p.zhu
+                        } else {
+                            p.t3
+                        });
 
                         ui.row()
                             .style(Style::row().flex_wrap().items_center().gap(6.0))
@@ -1421,7 +1410,9 @@ impl ManagerState {
                                     batch_btn
                                         .ghost()
                                         .small()
-                                        .tooltip("批量多选移动分组、设标签或删除（也可按住 ⌘ 点击多选）")
+                                        .tooltip(
+                                            "批量多选移动分组、设标签或删除（也可按住 ⌘ 点击多选）",
+                                        )
                                         .clicked()
                                 };
                                 if batch_clicked {
@@ -1558,8 +1549,11 @@ impl ManagerState {
                         )
                         .children(|ui| {
                             ui.text("当前分组：").text_sm().text_color(p.t3);
-                            ui.text_input(&mut self.rename_pack_draft)
-                                .w(if compact { 120.0 } else { 164.0 });
+                            ui.text_input(&mut self.rename_pack_draft).w(if compact {
+                                120.0
+                            } else {
+                                164.0
+                            });
                             if ui.button("改名").small().clicked() {
                                 rename_pack_req = Some((pid, self.rename_pack_draft.clone()));
                             }
@@ -1607,22 +1601,21 @@ impl ManagerState {
                                         if start >= items_snap.len() {
                                             break;
                                         }
-                                        ui.row()
-                                            .style(Style::row().w_fill().gap(8.0))
-                                            .children(|ui| {
+                                        ui.row().style(Style::row().w_fill().gap(8.0)).children(
+                                            |ui| {
                                                 for col_idx in 0..cols {
-                                                    let Some(item) = items_snap.get(start + col_idx)
+                                                    let Some(item) =
+                                                        items_snap.get(start + col_idx)
                                                     else {
                                                         // Keep column alignment uniform on trailing partial row.
                                                         ui.column()
-                                                            .style(
-                                                                Style::column().w_fill().h(74.0),
-                                                            )
+                                                            .style(Style::column().w_fill().h(74.0))
                                                             .children(|_| {});
                                                         continue;
                                                     };
-                                                    let is_batch_sel =
-                                                        self.sticker_selected_ids.contains(&item.id);
+                                                    let is_batch_sel = self
+                                                        .sticker_selected_ids
+                                                        .contains(&item.id);
                                                     let is_sel = if batch_active {
                                                         is_batch_sel
                                                     } else {
@@ -1689,7 +1682,8 @@ impl ManagerState {
                                                         }
                                                     }
                                                 }
-                                            });
+                                            },
+                                        );
                                     }
                                 }
 
@@ -1714,11 +1708,7 @@ impl ManagerState {
                                         ui.row()
                                             .style(Style::row().items_center().gap(4.0))
                                             .children(|ui| {
-                                                if ui
-                                                    .button("上一页")
-                                                    .ghost()
-                                                    .small()
-                                                    .clicked()
+                                                if ui.button("上一页").ghost().small().clicked()
                                                     && cur_page > 0
                                                 {
                                                     next_page = Some(cur_page - 1);
@@ -1730,11 +1720,7 @@ impl ManagerState {
                                                 ))
                                                 .text_sm()
                                                 .text_color(p.t2);
-                                                if ui
-                                                    .button("下一页")
-                                                    .ghost()
-                                                    .small()
-                                                    .clicked()
+                                                if ui.button("下一页").ghost().small().clicked()
                                                     && cur_page + 1 < total_pages
                                                 {
                                                     next_page = Some(cur_page + 1);
@@ -1817,7 +1803,8 @@ impl ManagerState {
                                                     {
                                                         batch_delete_exec = true;
                                                     }
-                                                    if ui.button("取消").ghost().small().clicked() {
+                                                    if ui.button("取消").ghost().small().clicked()
+                                                    {
                                                         self.sticker_batch_delete_confirm = false;
                                                     }
                                                 });
@@ -1836,9 +1823,7 @@ impl ManagerState {
                                             .text_color(p.t3);
                                     }
                                 } else if let Some(sel) = selected_item {
-                                    if let Some(bmp) =
-                                        thumbs.get(sticker_thumb_cache_key(sel.id))
-                                    {
+                                    if let Some(bmp) = thumbs.get(sticker_thumb_cache_key(sel.id)) {
                                         ui.row()
                                             .style(Style::row().w_fill().justify_center())
                                             .children(|ui| {
@@ -1848,7 +1833,11 @@ impl ManagerState {
                                     }
                                     ui.text(format!(
                                         "{} · {}×{} · {}",
-                                        if sel.format.is_gif() { "GIF 动图" } else { "PNG" },
+                                        if sel.format.is_gif() {
+                                            "GIF 动图"
+                                        } else {
+                                            "PNG"
+                                        },
                                         sel.width,
                                         sel.height,
                                         format_bytes(sel.byte_size)
@@ -1876,25 +1865,27 @@ impl ManagerState {
                                     }
 
                                     ui.spacer();
-                                    ui.row().style(Style::row().w_fill().gap(6.0)).children(|ui| {
-                                        if ui
-                                            .button("复制")
-                                            .icon(IconName::Copy)
-                                            .small()
-                                            .clicked()
-                                        {
-                                            action = ManagerAction::CopySticker { id: sel.id };
-                                        }
-                                        if ui
-                                            .button("删除")
-                                            .icon(IconName::Trash)
-                                            .danger()
-                                            .small()
-                                            .clicked()
-                                        {
-                                            delete_sticker_req = Some(sel.id);
-                                        }
-                                    });
+                                    ui.row()
+                                        .style(Style::row().w_fill().gap(6.0))
+                                        .children(|ui| {
+                                            if ui
+                                                .button("复制")
+                                                .icon(IconName::Copy)
+                                                .small()
+                                                .clicked()
+                                            {
+                                                action = ManagerAction::CopySticker { id: sel.id };
+                                            }
+                                            if ui
+                                                .button("删除")
+                                                .icon(IconName::Trash)
+                                                .danger()
+                                                .small()
+                                                .clicked()
+                                            {
+                                                delete_sticker_req = Some(sel.id);
+                                            }
+                                        });
                                 } else {
                                     ui.text("点击左侧图片查看详情，或按住 ⌘ 多选批量处理")
                                         .text_sm()
@@ -2069,15 +2060,41 @@ impl ManagerState {
         );
 
         ui.column()
-            .style(Style::column().fill().px(24.0).pt(8.0).pb(24.0).gap(18.0).bg(p.s3))
+            .style(
+                Style::column()
+                    .fill()
+                    .px(24.0)
+                    .pt(8.0)
+                    .pb(24.0)
+                    .gap(18.0)
+                    .bg(p.s3),
+            )
             .children(|ui| {
                 // Clean tonal stats row (no bordered cards)
                 ui.row()
                     .style(Style::row().w_fill().gap(12.0))
                     .children(|ui| {
-                        stat_tile(ui, p, card_bg, "总记录", format!("{} 条", self.stats.total_items));
-                        stat_tile(ui, p, card_bg, "置顶保护", format!("{} 条", self.stats.pinned_items));
-                        stat_tile(ui, p, card_bg, "图片数量", format!("{} 张", self.stats.image_items));
+                        stat_tile(
+                            ui,
+                            p,
+                            card_bg,
+                            "总记录",
+                            format!("{} 条", self.stats.total_items),
+                        );
+                        stat_tile(
+                            ui,
+                            p,
+                            card_bg,
+                            "置顶保护",
+                            format!("{} 条", self.stats.pinned_items),
+                        );
+                        stat_tile(
+                            ui,
+                            p,
+                            card_bg,
+                            "图片数量",
+                            format!("{} 张", self.stats.image_items),
+                        );
                         stat_tile(
                             ui,
                             p,
@@ -2290,7 +2307,15 @@ impl ManagerState {
 
         ui.scroll()
             .fill()
-            .style(Style::column().fill().px(24.0).pt(8.0).pb(24.0).gap(16.0).bg(p.s3))
+            .style(
+                Style::column()
+                    .fill()
+                    .px(24.0)
+                    .pt(8.0)
+                    .pb(24.0)
+                    .gap(16.0)
+                    .bg(p.s3),
+            )
             .children(|ui| {
                 // Appearance & font
                 ui.column()
@@ -2973,7 +2998,15 @@ impl ManagerState {
 
         ui.scroll()
             .fill()
-            .style(Style::column().fill().px(24.0).pt(8.0).pb(24.0).gap(16.0).bg(p.s3))
+            .style(
+                Style::column()
+                    .fill()
+                    .px(24.0)
+                    .pt(8.0)
+                    .pb(24.0)
+                    .gap(16.0)
+                    .bg(p.s3),
+            )
             .children(|ui| {
                 // Card 1: Service selector & Account row
                 ui.column()

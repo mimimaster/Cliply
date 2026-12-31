@@ -158,7 +158,10 @@ fn read_bounded_sticker_file_rejects_oversized_sparse_file_before_allocating() {
 
     let store = StickerStore::open(&tmp.0).unwrap();
     let import_err = store.import_file(&big_path, None, None).unwrap_err();
-    assert!(import_err.contains("20 MB"), "unexpected error: {import_err}");
+    assert!(
+        import_err.contains("20 MB"),
+        "unexpected error: {import_err}"
+    );
     assert_eq!(store.total_count(), 0);
 }
 
@@ -295,7 +298,10 @@ fn property_sticker_store_invariants_and_shared_2mib_bitmap_budget() {
         let added = store.import_bytes(&sample_png(seed), None, None).unwrap();
         batch_ids.push(added.item().id);
     }
-    assert_eq!(store.move_many_to_pack(&batch_ids, batch_pack.id).unwrap(), 4);
+    assert_eq!(
+        store.move_many_to_pack(&batch_ids, batch_pack.id).unwrap(),
+        4
+    );
     assert_eq!(store.update_many_labels(&batch_ids, "批量标签").unwrap(), 4);
     let moved_page = store
         .query_page(StickerPackFilter::Pack(batch_pack.id), "批量标签", 0, 20)
@@ -309,8 +315,14 @@ fn property_sticker_store_invariants_and_shared_2mib_bitmap_budget() {
             .total_count,
         0
     );
-    assert_eq!(fs::read_dir(root.join("blobs")).unwrap().count(), live_ids.len());
-    assert_eq!(fs::read_dir(root.join("thumbs")).unwrap().count(), live_ids.len());
+    assert_eq!(
+        fs::read_dir(root.join("blobs")).unwrap().count(),
+        live_ids.len()
+    );
+    assert_eq!(
+        fs::read_dir(root.join("thumbs")).unwrap().count(),
+        live_ids.len()
+    );
 
     // Shared 2 MiB BoundedBitmapCache invariant: interleaved positive history IDs and negative
     // sticker IDs must never collide and must never exceed IMAGE_MEMORY_CACHE_BUDGET_BYTES.

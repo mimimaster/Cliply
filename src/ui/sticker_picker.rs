@@ -127,12 +127,7 @@ impl StickerPickerState {
         tabs
     }
 
-    fn cycle_tab(
-        &mut self,
-        forward: bool,
-        store: &StickerStore,
-        thumbs: &mut BoundedBitmapCache,
-    ) {
+    fn cycle_tab(&mut self, forward: bool, store: &StickerStore, thumbs: &mut BoundedBitmapCache) {
         let tabs = self.tab_filters();
         if tabs.is_empty() {
             return;

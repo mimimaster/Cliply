@@ -69,128 +69,8 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "draft=${DRAFT}" >> "$GITHUB_OUTPUT"
 
-  build-macos:
-    name: Build macOS (${{ matrix.arch }})
-    needs: prepare
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            target: aarch64-apple-darwin
-            run_tests: true
-          - arch: x86_64
-            target: x86_64-apple-darwin
-            run_tests: false
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-          components: clippy, rustfmt
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: macos-${{ matrix.arch }}
-
-      - name: Format, Clippy, and unit tests
-        if: matrix.run_tests
-        run: |
-          cargo fmt --all -- --check
-          cargo clippy --locked --all-targets -- -D warnings
-          cargo test --locked --all-targets
-
-      - name: Import Apple Developer ID certificate
-        id: sign
-        env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-        run: |
-          set -euo pipefail
-          if [[ -z "${APPLE_CERTIFICATE:-}" || -z "${APPLE_CERTIFICATE_PASSWORD:-}" ]]; then
-            if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
-              echo "Error: APPLE_CERTIFICATE and APPLE_CERTIFICATE_PASSWORD are required for tag releases." >&2
-              exit 1
-            fi
-            echo "Developer ID secrets not configured; falling back to ad-hoc signing for manual run."
-            echo "signed=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          KEYCHAIN_PASS="$(openssl rand -hex 24)"
-          KEYCHAIN_PATH="$RUNNER_TEMP/cliply-signing.keychain-db"
-          CERT_PATH="$RUNNER_TEMP/cert.p12"
-
-          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$CERT_PATH"
-          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-          security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
-          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
-          rm -f "$CERT_PATH"
-          echo "signed=true" >> "$GITHUB_OUTPUT"
-
-      - name: Package macOS DMG
-        env:
-          CLIPLY_GOOGLE_CLIENT_ID: ${{ secrets.CLIPLY_GOOGLE_CLIENT_ID }}
-          CLIPLY_GOOGLE_CLIENT_SECRET: ${{ secrets.CLIPLY_GOOGLE_CLIENT_SECRET }}
-        run: |
-          set -euo pipefail
-          chmod +x scripts/package-macos.sh
-          if [[ "${{ steps.sign.outputs.signed }}" == "true" ]]; then
-            ./scripts/package-macos.sh --target "${{ matrix.target }}"
-          else
-            ./scripts/package-macos.sh --local --target "${{ matrix.target }}"
-          fi
-          ASSET="dist/Cliply-${{ needs.prepare.outputs.version }}-macos-${{ matrix.arch }}.dmg"
-          cp dist/Cliply.dmg "$ASSET"
-
-      - name: Notarize and staple DMG
-        if: steps.sign.outputs.signed == 'true'
-        env:
-          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
-          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
-        run: |
-          set -euo pipefail
-          if [[ -z "${APPLE_API_KEY:-}" || -z "${APPLE_API_ISSUER:-}" || -z "${APPLE_API_KEY_P8:-}" ]]; then
-            if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
-              echo "Error: APPLE_API_KEY, APPLE_API_ISSUER, and APPLE_API_KEY_P8 are required for tag releases." >&2
-              exit 1
-            fi
-            echo "Apple notarization API Key secrets not configured; skipping notarization for manual run."
-            exit 0
-          fi
-          KEY_PATH="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY}.p8"
-          trap 'rm -f "$KEY_PATH"' EXIT
-          printf '%s' "$APPLE_API_KEY_P8" > "$KEY_PATH"
-          chmod 600 "$KEY_PATH"
-
-          ASSET="dist/Cliply-${{ needs.prepare.outputs.version }}-macos-${{ matrix.arch }}.dmg"
-          xcrun notarytool submit "$ASSET" \
-            --key "$KEY_PATH" \
-            --key-id "$APPLE_API_KEY" \
-            --issuer "$APPLE_API_ISSUER" \
-            --wait
-          xcrun stapler staple "$ASSET"
-          xcrun stapler validate "$ASSET"
-
-      - name: Clean up temporary signing keychain
-        if: always()
-        run: |
-          security delete-keychain "$RUNNER_TEMP/cliply-signing.keychain-db" 2>/dev/null || true
-          rm -f "$RUNNER_TEMP/cert.p12"
-
-      - name: Upload macOS artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-macos-${{ matrix.arch }}
-          path: dist/Cliply-${{ needs.prepare.outputs.version }}-macos-${{ matrix.arch }}.dmg
-
+  # macOS DMG is built & Developer ID signed locally and uploaded via `gh release upload`
+  # to avoid long GitHub Actions macos-15 runner queues.
   build-windows:
     name: Build Windows (x64)
     needs: prepare
@@ -285,7 +165,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [prepare, build-macos, build-windows, build-linux]
+    needs: [prepare, build-windows, build-linux]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

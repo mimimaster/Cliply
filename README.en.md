@@ -10,141 +10,80 @@
 
 <p align="center"><a href="./README.md">简体中文</a> | <b>English</b></p>
 
-<p align="center"><a href="https://github.com/mimimaster/Cliply/releases"><b>Downloads</b></a> · <a href="#preview"><b>Preview</b></a> · <a href="#quick-start"><b>Quick Start</b></a> · <a href="#local-stickers--browser-extension-macos-optional"><b>Stickers &amp; Extension</b></a> · <a href="#comparison"><b>Comparison</b></a> · <a href="#build-from-source"><b>Build</b></a></p>
+<p align="center"><a href="https://github.com/mimimaster/Cliply/releases"><b>Downloads</b></a> · <a href="#preview"><b>Preview</b></a> · <a href="#quick-start"><b>Quick Start</b></a> · <a href="#local-stickers--extension-macos-optional"><b>Stickers</b></a> · <a href="#build-from-source"><b>Build</b></a></p>
 
 </div>
 
-Built with **Rust + CPUI** pure-CPU native rendering — no Electron, no WebView, no telemetry, local-only with zero network calls by default (optional E2E-encrypted cloud sync, off by default), and **no Screen Recording permission**.
+Built with **Rust + CPUI** pure-CPU native rendering — no Electron, no WebView, no telemetry, local-only by default (optional E2E-encrypted cloud sync), and **no Screen Recording permission**.
 
 ---
 
 ## Preview
 
 <p align="center">
-  <img src="./docs/screenshots/preview-picker.png" width="820" alt="Cliply Quick Picker (Dark Liquid Glass & Light Inkstone with Preview)" />
+  <img src="./docs/screenshots/preview-picker.png" width="820" alt="Cliply Quick Picker" />
 </p>
 
 <p align="center">
-  <img src="./docs/screenshots/preview-manager.png" width="820" alt="Cliply Manager Window (Liquid Glass)" />
+  <img src="./docs/screenshots/preview-manager.png" width="820" alt="Cliply Manager Window" />
 </p>
 
 ---
 
 ## Highlights
 
-- **Themes, Opacity & Custom Fonts**: Switch between macOS 26 Liquid Glass / Windows 11 backdrop and solid Inkstone, adjust window opacity (`30%–100%`), collapse the sidebar, pick Light/Dark/System themes, upload custom `.ttf`/`.otf`/`.ttc` UI fonts, and toggle image previews on/off.
-- **Bounded Low Memory**: Original images and large texts (`> 256 KiB`) stay on disk; history and stickers share a single strict `2 MiB` LRU thumbnail cache (`96px`), the sticker database opens lazily on first use (zero idle overhead when unused), and memory is reclaimed promptly on window close, clear, or large-paste bursts.
-- **Lazy Paste on macOS**: Copying history PNGs and animated GIF stickers uses an fd-backed `NSPasteboardItemDataProvider` instead of eagerly loading full blobs into RAM.
-- **Instant Search at Scale**: SQLite WAL + `64K`-bounded FTS5 trigram indexing (zero large-text DB bloat) with up to `1,000,000` items and sub-millisecond search on 100k rows.
-- **Local Stickers & Browser Collector (macOS Optional)**: Manage local PNG/GIF stickers with packs and search, streaming AVFoundation MP4-to-GIF conversion (`<= 20 MB`), Finder Quick Action, and a Chromium right-click extension.
-- **Privacy Guardrails**: Ignores password managers and concealed/transient pasteboard types by default, with one-click pause, ignore-next-copy, and clear-unpinned.
+- **Three Panel Styles & Customization**: Solid Inkstone, **Pure White**, and macOS Liquid Glass / Windows 11 backdrop, with window opacity (`30%–100%`), collapsible sidebar, and custom fonts (`.ttf/.otf/.ttc`).
+- **Bounded Low Memory**: Large images and long text (`> 256 KiB`) stay on disk; history and stickers share a strict `2 MiB` thumbnail cache (`2.1 MB` idle on Windows, `13 MB` on macOS). macOS uses fd-backed lazy pasteboard delivery for PNGs and animated GIFs.
+- **Instant Search**: SQLite WAL + `64K`-bounded FTS5 trigram supporting up to `1,000,000` items (`0.5 ms` on 100k rows).
+- **Local Stickers & Extension (macOS Optional)**: Lazily opened local sticker DB (zero idle overhead when unused), responsive grid with batch move/label/delete and drag-and-drop import, streaming AVFoundation MP4-to-GIF (`<= 20 MB`), Finder Quick Action, and Chromium right-click extension.
+- **Privacy & Low Noise**: Ignores password managers by default, one-click pause/clear, and Quick Picker's image preview drawer stays collapsed by default (`Space` to toggle).
 
 ---
 
 ## Quick Start
 
-Download the macOS `.dmg`, Windows `.zip`, or Linux `.tar.gz` (`x86_64` / `arm64`, extract and run `./install.sh`) from **[GitHub Releases](https://github.com/mimimaster/Cliply/releases)**.
+Download the macOS `.dmg`, Windows `.zip`, or Linux `.tar.gz` (extract and run `./install.sh`) from **[GitHub Releases](https://github.com/mimimaster/Cliply/releases)**.
 
-- **Permissions**: Copy-only requires zero permissions. For auto-paste on macOS, enable `Cliply` in **System Settings → Privacy & Security → Accessibility** (Windows and Linux X11 require no extra permission).
-- **Linux Notes**: Full background capture, tray, and auto-paste on X11; on Wayland, Cliply supports `wl-clipboard` and gracefully falls back to copy-only (`Enter` copies, press `Ctrl+V` manually). Supports `cliply --picker` / `--manager` for desktop shortcuts without a tray host.
+- **Permissions**: Copy-only requires zero permissions. For auto-paste on macOS, enable `Cliply` in **System Settings → Privacy & Security → Accessibility**. Linux X11 has full support; Wayland uses `wl-clipboard` in copy-only mode (`cliply --picker` / `--manager` supported).
 
 | Action | macOS | Windows / Linux |
 | :--- | :--- | :--- |
-| Open / Close Quick Picker | `Command + Shift + V` | `Ctrl + Shift + V` |
-| Open / Close Manager Window | `Command + Option + V` | `Ctrl + Alt + V` |
-| Select previous / next item | `↑` / `↓` | `↑` / `↓` |
-| Paste selected item | `Enter` | `Enter` |
-| Paste as plain text | `Shift + Enter` | `Shift + Enter` |
-| Copy only | `Option + Enter` | `Alt + Enter` |
-| Paste item 1–9 | `Command + 1–9` | `Ctrl + 1–9` |
-| Toggle preview | `Space` / `Tab` / `Option + Space` | `Space` / `Tab` / `Alt + Space` |
-| Switch filter | `Command + ←` / `→`, `Control + Tab` | `Ctrl + ←` / `→`, `Ctrl + Tab` |
-| Pin / unpin item | `Command + P` | `Ctrl + P` |
-| Save selected history image as sticker (macOS) | `Command + E` | — |
-| Open / Close Sticker Picker (macOS) | `Command + Shift + E` | — |
-| Save clipboard image as sticker (macOS) | Configurable in Settings (unbound by default) | — |
-| Toggle auto-paste / copy only | `Command + M` | `Ctrl + M` |
-| Toggle original / plain text default | `Command + T` | `Ctrl + T` |
-| Delete selected unpinned item | `Command + Delete` / `Option + Delete` | `Ctrl + Backspace` / `Alt + Backspace` |
-| Open Manager Window | `Command + ,` | `Ctrl + ,` |
-| Collapse preview / close picker | `Esc` | `Esc` |
-
-Manager window sidebar shortcuts: `⌘1` History, `⌘2` Stickers, `⌘3` Storage, `⌘4` Settings, `⌘5` Privacy, `⌘6` Sync on macOS (`Ctrl + 1–5` on Windows / Linux, where the macOS-only Stickers tab is hidden).
+| Quick Picker / Manager Window | `⌘⇧V` / `⌘⌥V` (or `⌘,`) | `Ctrl+Shift+V` / `Ctrl+Alt+V` (or `Ctrl+,`) |
+| Paste / Plain Text / Copy Only | `Enter` / `⇧Enter` / `⌥Enter` | `Enter` / `Shift+Enter` / `Alt+Enter` |
+| Paste item 1–9 | `⌘1–9` | `Ctrl+1–9` |
+| Preview / Filter / Pin / Delete | `Space` / `⌘←→` / `⌘P` / `⌘⌫` | `Space` / `Ctrl+←→` / `Ctrl+P` / `Ctrl+⌫` |
+| Toggle Auto-Paste / Plain Default | `⌘M` / `⌘T` | `Ctrl+M` / `Ctrl+T` |
+| Sticker Picker / Save History Image (macOS) | `⌘⇧E` / `⌘E` (custom quick-save in Settings) | — |
+| Manager Sidebar Tabs | `⌘1–6` | `Ctrl+1–5` |
 
 ---
 
-## Local Stickers & Browser Extension (macOS Optional)
+## Local Stickers & Extension (macOS Optional)
 
-Local-only PNG and animated GIF sticker library (never synced to the cloud), lazily opened on first use for zero startup/idle overhead and sharing the global `2 MiB` thumbnail cache:
+Local-only PNG and animated GIF library (never synced to the cloud):
 
-- **Sticker Picker**: Press `Command + Shift + E` (or launch `cliply --stickers`) to open an IM-style `5×4` grid with pack tabs, label/keyword search, fd-backed lazy paste (GIFs publish both `public.file-url` and lazy `com.compuserve.gif`), and `Esc` dismissal.
-- **Ways to Collect**:
-  - Click **从剪贴板收图** in Stickers or bind a custom global quick-save shortcut in Settings (unbound by default to avoid conflicting with system `Cmd+Shift+S` Save As; decodes/transcodes on a background thread with strict `<= 20 MB` pre-read validation);
-  - `Command + E` on any image row inside the Quick Picker;
-  - Batch import, pack management, and label editing in the Manager window under **Stickers** (`⌘2`);
-  - Finder right-click Quick Action **添加到 Cliply 表情包** (`cliply --add-sticker`).
-- **Chromium Right-Click Extension** ([`personal/chrome-extension/`](./personal/chrome-extension/README.md)):
-  - Right-click any image, GIF, or overlay-wrapped animated video on sites like X/Twitter, Reddit, Discord, Weibo, Xiaohongshu, and Telegram Web to save directly into Cliply via Native Messaging (streams short MP4 loops frame-by-frame into real GIFs via native AVFoundation, `20 MB` limit).
-  - Bypasses X/Twitter's `contextmenu` hijack, falls back to in-page `fetch` for anti-hotlink media, and shows in-page toast notifications.
-  - Setup: install `Cliply.app` in `/Applications/`, run `./personal/install-local.sh` to register the Native Messaging Host and Finder Quick Action, then load `personal/chrome-extension/` as an unpacked extension in Chrome/Edge/Brave/Arc. See [`personal/chrome-extension/README.md`](./personal/chrome-extension/README.md) (Chinese) for details.
-
----
-
-## Comparison
-
-| Item | Cliply | Maccy | Paste | Ditto |
-| :--- | :--- | :--- | :--- | :--- |
-| Platforms | macOS / Win / Linux | macOS | macOS / iOS | Windows |
-| Stack | Rust + CPUI | Swift + AppKit | Swift | C++ + Win32 |
-| Storage / Search | SQLite + FTS5 | SQLite | CoreData | SQLite |
-| Image Cache | Disk + 2MB cap | In DB | Card cache | In DB |
-| Large Image Write | macOS lazy (PNG & GIF) | Direct | Direct | Direct |
-| Idle Memory | Win 2.1MB / Mac 13MB (idle) | Unverified | Unverified | Unverified |
-| Network | Offline by default (optional E2E cloud sync) | None | iCloud | Optional LAN |
-| License | MITNC-1.0 | MIT | Subscription | GPL-3.0 |
+- **Picker & Batch Management**: `⌘⇧E` opens the `5×4` sticker picker; Manager (`⌘2`) supports responsive grids, drag-and-drop import, and batch move/label/delete, alongside `⌘E` from history and Finder Quick Action (`cliply --add-sticker`).
+- **Chromium Extension** ([`personal/chrome-extension/`](./personal/chrome-extension/README.md)): Right-click any image, GIF, or animated video on X/Twitter, Reddit, Discord, Weibo, Xiaohongshu, or Telegram Web to save directly via Native Messaging (streaming AVFoundation MP4-to-GIF, `20 MB` limit). Install `Cliply.app` in `/Applications/`, run `./personal/install-local.sh`, then load `personal/chrome-extension/` unpacked.
 
 ---
 
 ## Build from Source
 
 ```bash
-# macOS
-cargo test --locked --all-targets
-./scripts/package-macos.sh          # Developer ID signed; pass --local for ad-hoc
-```
+# macOS (pass --local for ad-hoc; default signs with local Developer ID)
+cargo test --locked --all-targets && ./scripts/package-macos.sh
 
-```powershell
-# Windows (x64)
-cargo test --locked --all-targets
-.\scripts\package-windows.ps1
-```
+# Windows (PowerShell)
+cargo test --locked --all-targets; .\scripts\package-windows.ps1
 
-```bash
 # Linux (x86_64 / arm64)
-cargo test --locked --all-targets
-./scripts/package-linux.sh
+cargo test --locked --all-targets && ./scripts/package-linux.sh
 ```
 
 ---
 
-## Acknowledgements
+## Acknowledgements & License
 
-Cliply builds on these open-source projects:
-
-- [CPUI](https://github.com/DEEIX-AI/cpui): the pure-CPU native Rust UI framework (`cpui`, `cpui-desktop`, `cpui-icons`) powering Cliply's zero-WebView interface.
-- [rusqlite](https://github.com/rusqlite/rusqlite): ergonomic Rust bindings to SQLite (WAL & FTS5 trigram) for fast offline history indexing.
-- [objc2](https://github.com/madsmtm/objc2): safe Objective-C bindings for macOS AppKit, `NSPasteboard`, and `NSStatusItem` integration.
-- [windows-rs](https://github.com/microsoft/windows-rs): official Rust Win32 bindings (`windows-sys`) for the native Windows clipboard listener, system tray, and DWM backdrop.
-- [x11rb](https://github.com/psychon/x11rb): pure-Rust X11 protocol client (`XFixes` & `XTest`) for the native Linux clipboard watcher, selection owner, and auto-paste.
-
----
-
-## Friends
-
-[Linux.Do](https://linux.do) — A community of ideals
-
----
-
-## License
-
-[MITNC-1.0 (MIT + NO CLAUDE License)](./LICENSE)
+- **Built with**: [CPUI](https://github.com/DEEIX-AI/cpui) · [rusqlite](https://github.com/rusqlite/rusqlite) · [objc2](https://github.com/madsmtm/objc2) · [windows-rs](https://github.com/microsoft/windows-rs) · [x11rb](https://github.com/psychon/x11rb)
+- **Friends**: [Linux.Do](https://linux.do) — A community of ideals
+- **License**: [MITNC-1.0 (MIT + NO CLAUDE License)](./LICENSE)

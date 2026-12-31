@@ -8,9 +8,7 @@ use cliply::ui::manager::{ManagerAction, ManagerState, ManagerTab, MANAGER_HEIGH
 use cliply::ui::picker::{
     PickerAction, PickerState, PickerViewContext, PICKER_HEIGHT, PICKER_WIDTH,
 };
-use cliply::ui::sticker_picker::{
-    StickerPickerState, STICKER_PICKER_HEIGHT, STICKER_PICKER_WIDTH,
-};
+use cliply::ui::sticker_picker::{StickerPickerState, STICKER_PICKER_HEIGHT, STICKER_PICKER_WIDTH};
 use cliply::update::UpdateCheckState;
 use cpui::{App, Context, Key, Offscreen, Shortcut, Theme, TitleBarInsets, Ui};
 
@@ -464,8 +462,12 @@ fn manager_sidebar_toggle_survives_thumb_requests_and_opacity_slider_commits() {
             );
         }
     }
-    let mut sp_target =
-        Offscreen::new(STICKER_PICKER_WIDTH as f32, STICKER_PICKER_HEIGHT as f32, 1.0).unwrap();
+    let mut sp_target = Offscreen::new(
+        STICKER_PICKER_WIDTH as f32,
+        STICKER_PICKER_HEIGHT as f32,
+        1.0,
+    )
+    .unwrap();
     let mut sp_ctx = Context::new(Theme::dark());
     let mut sp_thumbs = BoundedBitmapCache::default();
     let mut sp_state = StickerPickerState::new();

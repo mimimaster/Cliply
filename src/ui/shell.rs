@@ -346,10 +346,7 @@ pub struct CliplyApp {
 }
 
 impl CliplyApp {
-    pub fn new(
-        store: ClipboardStore,
-        instance_guard: Option<SingleInstanceGuard>,
-    ) -> Self {
+    pub fn new(store: ClipboardStore, instance_guard: Option<SingleInstanceGuard>) -> Self {
         let initial_settings = store.settings();
         let (tx, rx) = mpsc::channel();
         Self {
@@ -728,7 +725,8 @@ impl CliplyApp {
                             self.sticker_chord_id = Some(old);
                         }
                         desired.sticker_shortcut = prev.sticker_shortcut.clone();
-                        warning = Some(format!("表情面板快捷键 {new_chord} 已被占用，已保留原设置"));
+                        warning =
+                            Some(format!("表情面板快捷键 {new_chord} 已被占用，已保留原设置"));
                     } else {
                         self.registered_sticker_chord = Some(desired_sticker.to_string());
                         self.sticker_chord_id = Some(new_chord);
@@ -754,7 +752,9 @@ impl CliplyApp {
                     if let Err(err) =
                         shortcuts.register(new_chord, "Save clipboard image as Cliply sticker")
                     {
-                        eprintln!("[cliply] quick-save sticker hotkey rejected ({new_chord}): {err}");
+                        eprintln!(
+                            "[cliply] quick-save sticker hotkey rejected ({new_chord}): {err}"
+                        );
                         if let Some(old) = prev_chord {
                             let _ =
                                 shortcuts.register(old, "Save clipboard image as Cliply sticker");
@@ -1072,8 +1072,7 @@ impl CliplyApp {
     }
 
     fn refresh_stickers_views(&mut self) {
-        if self.sticker_picker.is_none()
-            && !self.manager.as_ref().is_some_and(|m| m.sticker_loaded)
+        if self.sticker_picker.is_none() && !self.manager.as_ref().is_some_and(|m| m.sticker_loaded)
         {
             return;
         }
@@ -2424,9 +2423,8 @@ impl App for CliplyApp {
                             self.pending_reopen_manager_tab = Some(tab);
                             self.pending_reopen_manager_pos = ui.window_position();
                             self.pending_reopen_manager_size = Some(ui.window_size());
-                            self.pending_reopen_manager_toast = outcome
-                                .style_changed
-                                .then(|| "已切换界面外观".to_string());
+                            self.pending_reopen_manager_toast =
+                                outcome.style_changed.then(|| "已切换界面外观".to_string());
                         }
                         self.close_manager(None);
                         ui.close_window();
@@ -2457,14 +2455,11 @@ impl App for CliplyApp {
                 ManagerAction::PreviewOpacity(opacity) => {
                     let saved = self.store.settings();
                     if Self::manager_uses_transparent_window(&saved) {
-                        let factor = f32::from(
-                            opacity.clamp(MIN_WINDOW_OPACITY, MAX_WINDOW_OPACITY),
-                        ) / 100.0;
-                        let (light, dark) = themes_for_appearance(
-                            saved.panel_style,
-                            saved.theme_mode,
-                            factor,
-                        );
+                        let factor =
+                            f32::from(opacity.clamp(MIN_WINDOW_OPACITY, MAX_WINDOW_OPACITY))
+                                / 100.0;
+                        let (light, dark) =
+                            themes_for_appearance(saved.panel_style, saved.theme_mode, factor);
                         ui.set_themes(light, dark);
                         if let Ok(handle) = ui.window_handle() {
                             platform::set_window_opacity(
