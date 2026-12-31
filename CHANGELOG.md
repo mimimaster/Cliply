@@ -2,6 +2,15 @@
 
 All notable changes to Cliply are documented in this file.
 
+## v0.1.7
+
+### 变更内容
+- **三端应用内更新（macOS / Windows / Linux）**：
+  - 设置页「关于与更新」新增应用内「立即更新」能力，自动匹配本机架构安装包与 `SHA256SUMS.txt` 校验文件。
+  - 后台流式下载实时显示进度条与字节进度，支持中途取消；下载完成后强制校验 SHA-256（macOS 额外执行 `codesign --verify --deep --strict` 及 Bundle ID / Team ID 校验）。
+  - 校验通过后原子替换当前安装并自动重启（失败自动回滚），同时保留浏览器下载入口作为兜底。
+- **macOS 自动公证与票据装订**：`scripts/package-macos.sh` 正式打包自动对 `Cliply.app` 与 `.dmg` 执行 Apple `notarytool` 公证和 `stapler` 票据装订。
+
 ## v0.1.6
 
 ### 变更内容
