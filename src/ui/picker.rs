@@ -30,6 +30,9 @@ pub enum PickerAction {
     TogglePin {
         id: i64,
     },
+    SaveAsSticker {
+        id: i64,
+    },
     Delete {
         id: i64,
     },
@@ -239,6 +242,12 @@ impl PickerState {
             } else if has_sc(Shortcut::command('p')) {
                 if let Some(id) = self.selected_id() {
                     action = PickerAction::TogglePin { id };
+                }
+            } else if has_sc(Shortcut::command('e')) {
+                if let Some(item) = self.items.get(self.selected_index) {
+                    if item.kind == ItemKind::Image {
+                        action = PickerAction::SaveAsSticker { id: item.id };
+                    }
                 }
             } else if is_cmd_left || is_ctrl_shift_tab {
                 let _ = ui.take_key(Key::Left);

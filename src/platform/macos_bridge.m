@@ -1,7 +1,9 @@
+#import <AVFoundation/AVFoundation.h>
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <Carbon/Carbon.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <CoreMedia/CoreMedia.h>
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
 #import <QuartzCore/QuartzCore.h>
@@ -721,6 +723,52 @@ int cliply_write_lazy_image_to_pasteboard(
     }
 }
 
+/// Publishes an animated GIF sticker to the general pasteboard with both `public.file-url`
+/// (so Chromium/Safari/Electron web editors receive an authentic animated `image/gif` File on Cmd+V)
+/// and `com.compuserve.gif` data (for native macOS apps), plus Cliply's self-marker UTI so our
+/// clipboard history poller ignores it.
+int cliply_write_gif_to_pasteboard(
+    const char *blob_path,
+    const char *self_marker_uti,
+    int64_t *out_change_count
+) {
+    if (!blob_path || blob_path[0] == '\0' || !self_marker_uti || self_marker_uti[0] == '\0') {
+        return 0;
+    }
+    @autoreleasepool {
+        NSString *nsPath = [NSString stringWithUTF8String:blob_path];
+        NSString *markerType = [NSString stringWithUTF8String:self_marker_uti];
+        if (!nsPath || !markerType) {
+            return 0;
+        }
+        NSData *gifData = [NSData dataWithContentsOfFile:nsPath];
+        if (!gifData || gifData.length == 0) {
+            return 0;
+        }
+        NSURL *fileUrl = [NSURL fileURLWithPath:nsPath];
+        if (!fileUrl) {
+            return 0;
+        }
+
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        [pb clearContents];
+
+        NSPasteboardItem *item = [[NSPasteboardItem alloc] init];
+        [item setData:[@"1" dataUsingEncoding:NSUTF8StringEncoding] forType:markerType];
+        [item setString:fileUrl.absoluteString forType:NSPasteboardTypeFileURL];
+        [item setData:gifData forType:@"com.compuserve.gif"];
+
+        BOOL ok = [pb writeObjects:@[item]];
+        if (!ok) {
+            return 0;
+        }
+        if (out_change_count) {
+            *out_change_count = (int64_t)pb.changeCount;
+        }
+        return 1;
+    }
+}
+
 static NSView *cliply_passthrough_hit_test(id self, SEL _cmd, NSPoint point) {
     (void)self;
     (void)_cmd;
@@ -940,5 +988,270 @@ void cliply_set_window_opacity(void *ns_view_ptr, int enable_glass, double opaci
         if (backdrop) {
             backdrop.alphaValue = clamped;
         }
+    }
+}
+
+typedef void (*CliplyEscCallback)(void *ctx);
+
+static id g_sticker_esc_monitor = nil;
+static __weak NSWindow *g_sticker_esc_window = nil;
+static CliplyEscCallback g_sticker_esc_cb = NULL;
+static void *g_sticker_esc_ctx = NULL;
+
+/// Activates the sticker picker window so keyboard events (including Esc) route to it immediately,
+/// and installs a local NSEvent monitor that dismisses the window cleanly on Esc (`keyCode == 53`)
+/// without an AppKit beep or text-field interception.
+void cliply_install_sticker_esc_dismiss(
+    void *ns_view_ptr,
+    CliplyEscCallback cb,
+    void *ctx
+) {
+    @autoreleasepool {
+        if (g_sticker_esc_monitor) {
+            [NSEvent removeMonitor:g_sticker_esc_monitor];
+            g_sticker_esc_monitor = nil;
+        }
+        g_sticker_esc_window = nil;
+        g_sticker_esc_cb = NULL;
+        g_sticker_esc_ctx = NULL;
+
+        if (!ns_view_ptr || !cb) {
+            return;
+        }
+        NSView *view = (__bridge NSView *)ns_view_ptr;
+        NSWindow *win = [view window];
+        if (!win) {
+            return;
+        }
+        // Ensure Accessory app brings the floating sticker panel to front with keyboard focus.
+        #pragma clang diagnostic push
+        #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        [[NSApplication sharedApplication] activateIgnoringOtherApps:YES];
+        #pragma clang diagnostic pop
+        [win makeKeyAndOrderFront:nil];
+
+        g_sticker_esc_window = win;
+        g_sticker_esc_cb = cb;
+        g_sticker_esc_ctx = ctx;
+
+        g_sticker_esc_monitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *event) {
+            NSWindow *target = g_sticker_esc_window;
+            if (!target || !target.isVisible) {
+                return event;
+            }
+            if (event.keyCode == 53) {
+                CliplyEscCallback fn_cb = g_sticker_esc_cb;
+                void *fn_ctx = g_sticker_esc_ctx;
+                if (fn_cb) {
+                    fn_cb(fn_ctx);
+                }
+                return nil;
+            }
+            return event;
+        }];
+    }
+}
+
+void cliply_uninstall_sticker_esc_dismiss(void) {
+    @autoreleasepool {
+        if (g_sticker_esc_monitor) {
+            [NSEvent removeMonitor:g_sticker_esc_monitor];
+            g_sticker_esc_monitor = nil;
+        }
+        g_sticker_esc_window = nil;
+        g_sticker_esc_cb = NULL;
+        g_sticker_esc_ctx = NULL;
+    }
+}
+
+/// Converts a short MP4/MOV/M4V video into a looping animated GIF89a using
+/// macOS AVFoundation + ImageIO (zero external binary dependencies).
+/// Returns 0 on success, negative error code on failure.
+int cliply_convert_video_to_gif(
+    const uint8_t *bytes,
+    size_t len,
+    uint32_t max_dim,
+    uint32_t fps,
+    double max_duration_sec,
+    uint8_t **out_gif,
+    size_t *out_len,
+    uint32_t *out_w,
+    uint32_t *out_h
+) {
+    if (!bytes || len == 0 || !out_gif || !out_len) {
+        return -1;
+    }
+    *out_gif = NULL;
+    *out_len = 0;
+    if (out_w) *out_w = 0;
+    if (out_h) *out_h = 0;
+
+    if (max_dim < 64) max_dim = 64;
+    if (max_dim > 720) max_dim = 720;
+    if (fps < 5) fps = 5;
+    if (fps > 20) fps = 20;
+    if (max_duration_sec < 0.5) max_duration_sec = 0.5;
+    if (max_duration_sec > 20.0) max_duration_sec = 20.0;
+
+    @autoreleasepool {
+        NSString *tmpName = [NSString stringWithFormat:@"cliply-vid-%@.mp4", [[NSUUID UUID] UUIDString]];
+        NSURL *tmpURL = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:tmpName]];
+        NSData *rawData = [NSData dataWithBytesNoCopy:(void *)bytes length:len freeWhenDone:NO];
+        NSError *writeErr = nil;
+        if (![rawData writeToURL:tmpURL options:NSDataWritingAtomic error:&writeErr]) {
+            return -2;
+        }
+
+        int result = -1;
+        @try {
+            AVURLAsset *asset = [AVURLAsset URLAssetWithURL:tmpURL options:@{
+                AVURLAssetPreferPreciseDurationAndTimingKey : @YES,
+            }];
+            if (!asset) {
+                return -3;
+            }
+            #pragma clang diagnostic push
+            #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            NSArray<AVAssetTrack *> *videoTracks = [asset tracksWithMediaType:AVMediaTypeVideo];
+            CMTime duration = asset.duration;
+            #pragma clang diagnostic pop
+            if (videoTracks.count == 0 || !CMTIME_IS_NUMERIC(duration)) {
+                return -4;
+            }
+            double durationSec = CMTimeGetSeconds(duration);
+            if (!(durationSec > 0.01) || !isfinite(durationSec)) {
+                return -5;
+            }
+            double effectiveDur = fmin(durationSec, max_duration_sec);
+
+            double targetFps = (double)fps;
+            float nominalFps = videoTracks.firstObject.nominalFrameRate;
+            if (nominalFps >= 5.0f && nominalFps < (float)targetFps) {
+                targetFps = (double)nominalFps;
+            }
+
+            NSUInteger frameCount = (NSUInteger)llround(effectiveDur * targetFps);
+            if (frameCount < 1) frameCount = 1;
+            if (frameCount > 180) frameCount = 180;
+
+            double frameDelay = (frameCount > 1) ? (effectiveDur / (double)frameCount) : 0.1;
+            if (frameDelay < 0.04) frameDelay = 0.04;
+            if (frameDelay > 1.0) frameDelay = 1.0;
+
+            AVAssetImageGenerator *gen = [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
+            gen.appliesPreferredTrackTransform = YES;
+            gen.maximumSize = CGSizeMake((CGFloat)max_dim, (CGFloat)max_dim);
+            gen.requestedTimeToleranceBefore = kCMTimeZero;
+            gen.requestedTimeToleranceAfter = kCMTimeZero;
+
+            CFMutableArrayRef frames = CFArrayCreateMutable(kCFAllocatorDefault, (CFIndex)frameCount, &kCFTypeArrayCallBacks);
+            if (!frames) {
+                return -6;
+            }
+
+            uint32_t firstW = 0;
+            uint32_t firstH = 0;
+            for (NSUInteger i = 0; i < frameCount; i++) {
+                @autoreleasepool {
+                    double sec = (frameCount > 1) ? ((double)i * frameDelay) : 0.0;
+                    if (sec >= durationSec) {
+                        sec = fmax(0.0, durationSec - 0.01);
+                    }
+                    CMTime t = CMTimeMakeWithSeconds(sec, 600);
+                    #pragma clang diagnostic push
+                    #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                    CGImageRef cgImg = [gen copyCGImageAtTime:t actualTime:NULL error:NULL];
+                    #pragma clang diagnostic pop
+                    if (!cgImg) {
+                        // Retry with relaxed tolerance if exact frame seek fails on sparse keyframes.
+                        gen.requestedTimeToleranceBefore = CMTimeMakeWithSeconds(0.15, 600);
+                        gen.requestedTimeToleranceAfter = CMTimeMakeWithSeconds(0.15, 600);
+                        #pragma clang diagnostic push
+                        #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                        cgImg = [gen copyCGImageAtTime:t actualTime:NULL error:NULL];
+                        #pragma clang diagnostic pop
+                        gen.requestedTimeToleranceBefore = kCMTimeZero;
+                        gen.requestedTimeToleranceAfter = kCMTimeZero;
+                    }
+                    if (cgImg) {
+                        if (firstW == 0) {
+                            firstW = (uint32_t)CGImageGetWidth(cgImg);
+                            firstH = (uint32_t)CGImageGetHeight(cgImg);
+                        }
+                        CFArrayAppendValue(frames, cgImg);
+                        CGImageRelease(cgImg);
+                    }
+                }
+            }
+
+            CFIndex actualCount = CFArrayGetCount(frames);
+            if (actualCount <= 0 || firstW == 0 || firstH == 0) {
+                CFRelease(frames);
+                return -7;
+            }
+
+            double actualDelay = (actualCount > 1) ? (effectiveDur / (double)actualCount) : 0.1;
+            if (actualDelay < 0.04) actualDelay = 0.04;
+            if (actualDelay > 1.0) actualDelay = 1.0;
+
+            NSMutableData *gifData = [NSMutableData data];
+            CFStringRef gifUti = (__bridge CFStringRef)UTTypeGIF.identifier;
+            CGImageDestinationRef dest = CGImageDestinationCreateWithData(
+                (__bridge CFMutableDataRef)gifData,
+                gifUti,
+                (size_t)actualCount,
+                NULL
+            );
+            if (!dest) {
+                CFRelease(frames);
+                return -8;
+            }
+
+            NSDictionary *fileProps = @{
+                (__bridge id)kCGImagePropertyGIFDictionary : @{
+                    (__bridge id)kCGImagePropertyGIFLoopCount : @0,
+                },
+            };
+            CGImageDestinationSetProperties(dest, (__bridge CFDictionaryRef)fileProps);
+
+            NSDictionary *frameProps = @{
+                (__bridge id)kCGImagePropertyGIFDictionary : @{
+                    (__bridge id)kCGImagePropertyGIFDelayTime : @(actualDelay),
+                    (__bridge id)kCGImagePropertyGIFUnclampedDelayTime : @(actualDelay),
+                },
+            };
+
+            for (CFIndex i = 0; i < actualCount; i++) {
+                CGImageRef cgImg = (CGImageRef)CFArrayGetValueAtIndex(frames, i);
+                CGImageDestinationAddImage(dest, cgImg, (__bridge CFDictionaryRef)frameProps);
+            }
+
+            BOOL finalized = CGImageDestinationFinalize(dest);
+            CFRelease(dest);
+            CFRelease(frames);
+
+            if (!finalized || gifData.length < 6) {
+                return -9;
+            }
+
+            uint8_t *buf = (uint8_t *)malloc(gifData.length);
+            if (!buf) {
+                return -10;
+            }
+            memcpy(buf, gifData.bytes, gifData.length);
+            // ImageIO sometimes emits a GIF87a header even with GCE/NETSCAPE2.0 animation blocks;
+            // normalize animated outputs to standard GIF89a for maximum web/IM compatibility.
+            if (actualCount > 1 && gifData.length >= 6 && memcmp(buf, "GIF87a", 6) == 0) {
+                memcpy(buf, "GIF89a", 6);
+            }
+            *out_gif = buf;
+            *out_len = gifData.length;
+            if (out_w) *out_w = firstW;
+            if (out_h) *out_h = firstH;
+            result = 0;
+        } @finally {
+            [[NSFileManager defaultManager] removeItemAtURL:tmpURL error:nil];
+        }
+        return result;
     }
 }

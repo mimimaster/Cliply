@@ -22,6 +22,8 @@ pub enum InstanceCommand {
     OpenPicker,
     OpenManager,
     OpenSettings,
+    OpenStickers,
+    ReloadStickers,
 }
 
 impl InstanceCommand {
@@ -31,6 +33,8 @@ impl InstanceCommand {
             Self::OpenPicker => "picker\n",
             Self::OpenManager => "manager\n",
             Self::OpenSettings => "settings\n",
+            Self::OpenStickers => "stickers\n",
+            Self::ReloadStickers => "reload_stickers\n",
         }
     }
 
@@ -40,6 +44,8 @@ impl InstanceCommand {
             "picker" => Some(Self::OpenPicker),
             "manager" => Some(Self::OpenManager),
             "settings" => Some(Self::OpenSettings),
+            "stickers" => Some(Self::OpenStickers),
+            "reload_stickers" => Some(Self::ReloadStickers),
             _ => None,
         }
     }
@@ -212,6 +218,34 @@ fn forward_unix_command(socket_path: &Path, command: InstanceCommand) -> bool {
         thread::sleep(Duration::from_millis(40));
     }
     false
+}
+
+/// Sends a one-shot IPC command to an already-running Cliply instance for `data_dir`,
+/// without waiting or acquiring the single-instance lock.
+pub fn try_notify_running_instance(data_dir: &Path, command: InstanceCommand) -> bool {
+    #[cfg(unix)]
+    {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        let socket_path = unix_socket_path(data_dir);
+        if let Ok(mut stream) = UnixStream::connect(&socket_path) {
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+            if stream.write_all(command.as_wire().as_bytes()).is_ok() {
+                let mut reply = [0u8; 16];
+                if let Ok(n) = stream.read(&mut reply) {
+                    return reply[..n].starts_with(b"ok");
+                }
+            }
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (data_dir, command);
+        false
+    }
 }
 
 /// Acquires the per-`data_dir` single-instance lock BEFORE opening SQLite or starting any poller.

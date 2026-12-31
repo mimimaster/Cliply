@@ -3,6 +3,7 @@ use cliply::contracts::{
     ThemeMode, DEFAULT_WINDOW_OPACITY,
 };
 use cliply::media::BoundedBitmapCache;
+use cliply::storage::stickers::StickerStore;
 use cliply::ui::manager::{ManagerAction, ManagerState, ManagerTab, MANAGER_HEIGHT, MANAGER_WIDTH};
 use cliply::ui::picker::{
     PickerAction, PickerState, PickerViewContext, PICKER_HEIGHT, PICKER_WIDTH,
@@ -270,12 +271,15 @@ fn picker_respects_disabled_image_preview() {
 struct ManagerHarness {
     manager: ManagerState,
     thumbs: BoundedBitmapCache,
+    stickers: StickerStore,
     actions: Vec<ManagerAction>,
 }
 
 impl App for ManagerHarness {
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        let act = self.manager.ui(ui, &mut self.thumbs, true, None);
+        let act = self
+            .manager
+            .ui(ui, &mut self.thumbs, &self.stickers, true, None);
         if !matches!(act, ManagerAction::None) {
             self.actions.push(act);
         }
@@ -287,6 +291,12 @@ fn manager_sidebar_toggle_survives_thumb_requests_and_opacity_slider_commits() {
     let mut target = Offscreen::new(MANAGER_WIDTH as f32, MANAGER_HEIGHT as f32, 1.0).unwrap();
     let mut ctx = Context::new(Theme::light());
     ctx.set_title_bar_insets(TitleBarInsets::new(78.0, 0.0, 28.0));
+    let tmp_stickers = std::env::temp_dir().join(format!(
+        "cliply_e2e_stickers_{}_{}",
+        std::process::id(),
+        cliply::contracts::now_ms()
+    ));
+    let stickers = StickerStore::open(&tmp_stickers).expect("open temp sticker store");
 
     let settings = AppSettings {
         panel_style: PanelStyle::Inkstone,
@@ -314,6 +324,7 @@ fn manager_sidebar_toggle_survives_thumb_requests_and_opacity_slider_commits() {
     let mut app = ManagerHarness {
         manager,
         thumbs: BoundedBitmapCache::default(),
+        stickers,
         actions: Vec::new(),
     };
     ctx.frame(&mut target, &mut app);
@@ -343,6 +354,7 @@ fn manager_sidebar_toggle_survives_thumb_requests_and_opacity_slider_commits() {
     // Switch through all tabs while collapsed.
     for tab in [
         ManagerTab::History,
+        ManagerTab::Stickers,
         ManagerTab::Storage,
         ManagerTab::Settings,
         ManagerTab::Privacy,
@@ -418,4 +430,5 @@ fn manager_sidebar_toggle_survives_thumb_requests_and_opacity_slider_commits() {
     picker_app.panel_style = PanelStyle::Inkstone;
     picker_app.window_opacity = 70;
     picker_ctx.frame(&mut picker_target, &mut picker_app);
+    let _ = std::fs::remove_dir_all(&tmp_stickers);
 }

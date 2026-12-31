@@ -1,6 +1,7 @@
 pub mod blobs;
 pub mod db;
 pub mod settings;
+pub mod stickers;
 
 use std::fs;
 use std::io::{Cursor, Read};

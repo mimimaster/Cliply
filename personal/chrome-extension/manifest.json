@@ -1,0 +1,33 @@
+{
+  "manifest_version": 3,
+  "name": "Cliply 表情包右键收集器（本地自用）",
+  "version": "1.1.2",
+  "description": "在网页上右键任意图片、GIF 或 X/Twitter 等站点动图视频，一键收入本地 Cliply 表情包库。",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAw9Mm1+wihwiTzOA2iW73dH8Dsdm8A7PVWB2LQD4Mxv6Zf23rHez8ZuEe5Cr8u1BQqLDii8LYKbxgxkEL9SXDguXVWMNWE4QN0txbYb9IaxgqCvfJVC5JOuf8JmTWDUyRKaQmHyC0tkILYecS6Si7H/QOYC1YQcmSL3+DVR9hTTYzmVQTXriE2yLKKVxz7fUB3e4r0lgi4z5IcA1yV9ys1ohQej+pccupceoDBQkZmqYR/hKJI9wdxVajDF1SBD13/+RGDKMMNrbyBNVAAhQ+RKE17rHNnj794p4pXgjS/Z4EhC+kgjn6lgwYvqXw9zaQqX6jloOVAfBfi/duxT4fxwIDAQAB",
+  "permissions": [
+    "contextMenus",
+    "nativeMessaging",
+    "notifications"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "all_frames": true,
+      "run_at": "document_start"
+    }
+  ],
+  "icons": {
+    "128": "icon.png"
+  }
+}

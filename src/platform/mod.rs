@@ -346,6 +346,22 @@ pub fn set_window_opacity(handle: RawWindowHandle, glass: bool, opacity: f32) {
     let _ = (handle, glass, opacity);
 }
 
+pub fn install_sticker_esc_dismiss(
+    handle: RawWindowHandle,
+    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    waker: cpui::Waker,
+) {
+    #[cfg(target_os = "macos")]
+    macos::install_sticker_esc_dismiss(handle, flag, waker);
+    #[cfg(not(target_os = "macos"))]
+    let _ = (handle, flag, waker);
+}
+
+pub fn uninstall_sticker_esc_dismiss() {
+    #[cfg(target_os = "macos")]
+    macos::uninstall_sticker_esc_dismiss();
+}
+
 pub fn configure_picker_window(
     handle: RawWindowHandle,
     glass: bool,
@@ -604,6 +620,60 @@ pub fn wait_for_process_exit(pid: u32, max_wait_ms: u64) {
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         std::thread::sleep(std::time::Duration::from_millis(max_wait_ms.min(150)));
+    }
+}
+
+pub fn write_sticker_to_pasteboard(blob_path: &Path, is_gif: bool) -> Result<i64, String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::write_sticker_to_pasteboard(blob_path, is_gif)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (blob_path, is_gif);
+        Err("当前平台暂不支持表情包粘贴".to_string())
+    }
+}
+
+pub type ClipboardImageBytes = (Vec<u8>, Option<String>);
+
+pub fn read_current_clipboard_image() -> Result<Option<ClipboardImageBytes>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::read_current_clipboard_image()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(None)
+    }
+}
+
+pub fn convert_image_to_png(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::convert_to_png(bytes)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let (w, h) = crate::storage::is_valid_png_dimensions(bytes)?;
+        Ok((bytes.to_vec(), w, h))
+    }
+}
+
+pub fn convert_video_to_gif(
+    bytes: &[u8],
+    max_dim: u32,
+    fps: u32,
+    max_duration_sec: f64,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::convert_video_to_gif(bytes, max_dim, fps, max_duration_sec)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (bytes, max_dim, fps, max_duration_sec);
+        Err("当前平台暂不支持视频转 GIF".to_string())
     }
 }
 

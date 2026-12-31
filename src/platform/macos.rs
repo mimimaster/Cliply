@@ -90,6 +90,17 @@ extern "C" {
         out_w: *mut u32,
         out_h: *mut u32,
     ) -> c_int;
+    fn cliply_convert_video_to_gif(
+        bytes: *const u8,
+        len: usize,
+        max_dim: u32,
+        fps: u32,
+        max_duration_sec: f64,
+        out_gif: *mut *mut u8,
+        out_len: *mut usize,
+        out_w: *mut u32,
+        out_h: *mut u32,
+    ) -> c_int;
     fn cliply_enable_first_mouse(ns_view_ptr: *mut c_void);
     fn cliply_save_png_panel(
         default_name: *const c_char,
@@ -124,6 +135,11 @@ extern "C" {
         self_marker_uti: *const c_char,
         out_change_count: *mut i64,
     ) -> c_int;
+    fn cliply_write_gif_to_pasteboard(
+        blob_path: *const c_char,
+        self_marker_uti: *const c_char,
+        out_change_count: *mut i64,
+    ) -> c_int;
     fn cliply_set_window_appearance(ns_view_ptr: *mut c_void, theme_mode: c_int);
     fn cliply_apply_window_material(
         ns_view_ptr: *mut c_void,
@@ -132,6 +148,12 @@ extern "C" {
         opacity: f64,
     );
     fn cliply_set_window_opacity(ns_view_ptr: *mut c_void, enable_glass: c_int, opacity: f64);
+    fn cliply_install_sticker_esc_dismiss(
+        ns_view_ptr: *mut c_void,
+        cb: extern "C" fn(*mut c_void),
+        ctx: *mut c_void,
+    );
+    fn cliply_uninstall_sticker_esc_dismiss();
 }
 
 pub fn disable_autofill() {
@@ -271,6 +293,54 @@ pub fn set_window_opacity(handle: RawWindowHandle, glass: bool, opacity: f32) {
     }
 }
 
+struct StickerEscCtx {
+    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    waker: cpui::Waker,
+}
+
+static STICKER_ESC_CTX: std::sync::Mutex<Option<Box<StickerEscCtx>>> = std::sync::Mutex::new(None);
+
+extern "C" fn on_sticker_esc_key(raw_ctx: *mut c_void) {
+    if raw_ctx.is_null() {
+        return;
+    }
+    // SAFETY: `raw_ctx` points to the Box owned by `STICKER_ESC_CTX` on the main AppKit thread,
+    // uninstalled before the Box is ever replaced or dropped.
+    let ctx = unsafe { &*(raw_ctx as *const StickerEscCtx) };
+    ctx.flag.store(true, std::sync::atomic::Ordering::Release);
+    ctx.waker.wake();
+}
+
+pub fn install_sticker_esc_dismiss(
+    handle: RawWindowHandle,
+    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    waker: cpui::Waker,
+) {
+    let RawWindowHandle::AppKit(appkit) = handle else {
+        return;
+    };
+    let mut guard = match STICKER_ESC_CTX.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    unsafe { cliply_uninstall_sticker_esc_dismiss() };
+    let boxed = Box::new(StickerEscCtx { flag, waker });
+    let ptr = (&*boxed as *const StickerEscCtx) as *mut c_void;
+    *guard = Some(boxed);
+    unsafe {
+        cliply_install_sticker_esc_dismiss(appkit.ns_view.as_ptr(), on_sticker_esc_key, ptr);
+    }
+}
+
+pub fn uninstall_sticker_esc_dismiss() {
+    let mut guard = match STICKER_ESC_CTX.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    unsafe { cliply_uninstall_sticker_esc_dismiss() };
+    *guard = None;
+}
+
 pub fn configure_picker_window(
     handle: RawWindowHandle,
     glass: bool,
@@ -385,7 +455,7 @@ pub fn make_thumbnail_png_from_file(
     Ok((png, out_w, out_h))
 }
 
-fn convert_to_png(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
+pub fn convert_to_png(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
     crate::media::global_decode_counter().record_full();
     let mut out_ptr: *mut u8 = std::ptr::null_mut();
     let mut out_len: usize = 0;
@@ -411,6 +481,40 @@ fn convert_to_png(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
     let png = slice.to_vec();
     unsafe { cliply_free_buffer(out_ptr) };
     Ok((png, out_w, out_h))
+}
+
+pub fn convert_video_to_gif(
+    bytes: &[u8],
+    max_dim: u32,
+    fps: u32,
+    max_duration_sec: f64,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    let mut out_ptr: *mut u8 = std::ptr::null_mut();
+    let mut out_len: usize = 0;
+    let (mut out_w, mut out_h) = (0u32, 0u32);
+    let rc = unsafe {
+        cliply_convert_video_to_gif(
+            bytes.as_ptr(),
+            bytes.len(),
+            max_dim,
+            fps,
+            max_duration_sec,
+            &mut out_ptr,
+            &mut out_len,
+            &mut out_w,
+            &mut out_h,
+        )
+    };
+    if rc != 0 || out_ptr.is_null() || out_len == 0 {
+        if !out_ptr.is_null() {
+            unsafe { cliply_free_buffer(out_ptr) };
+        }
+        return Err(format!("视频转 GIF 失败（错误码 {rc}）"));
+    }
+    let slice = unsafe { std::slice::from_raw_parts(out_ptr, out_len) };
+    let gif = slice.to_vec();
+    unsafe { cliply_free_buffer(out_ptr) };
+    Ok((gif, out_w, out_h))
 }
 
 fn read_pasteboard_types(pb: &NSPasteboard) -> Vec<String> {
@@ -767,6 +871,98 @@ pub fn write_item_to_pasteboard(detail: &ItemDetail, plain_only: bool) -> Result
             Ok(pb.changeCount() as i64)
         }
     }
+}
+
+/// Writes a sticker file (static PNG or animated GIF) directly to the macOS general pasteboard
+/// with Cliply's self-write marker so our clipboard history poller ignores it.
+pub fn write_sticker_to_pasteboard(blob_path: &Path, is_gif: bool) -> Result<i64, String> {
+    let c_path = CString::new(blob_path.to_string_lossy().as_bytes())
+        .map_err(|_| "表情包路径含非法字符".to_string())?;
+    let c_marker = CString::new(SELF_WRITE_UTI).map_err(|_| "内部标记含非法字符".to_string())?;
+    let mut change_count: i64 = 0;
+    let ok = unsafe {
+        if is_gif {
+            cliply_write_gif_to_pasteboard(c_path.as_ptr(), c_marker.as_ptr(), &mut change_count)
+        } else {
+            cliply_write_lazy_image_to_pasteboard(
+                c_path.as_ptr(),
+                c_marker.as_ptr(),
+                &mut change_count,
+            )
+        }
+    };
+    if ok == 0 {
+        return Err("写入表情包图片到剪贴板失败（文件可能已移除）".to_string());
+    }
+    Ok(change_count)
+}
+
+/// Reads the current macOS clipboard image bytes (preserving animated GIF when present,
+/// or reading a copied local image file URL) for one-key quick saving to stickers.
+pub fn read_current_clipboard_image() -> Result<Option<super::ClipboardImageBytes>, String> {
+    objc2::rc::autoreleasepool(|_| {
+        let pb = NSPasteboard::generalPasteboard();
+        // 1. Prefer raw animated GIF if present on pasteboard
+        let gif_type = NSString::from_str("com.compuserve.gif");
+        if let Some(data) = pb.dataForType(&gif_type) {
+            let bytes = data.to_vec();
+            if !bytes.is_empty() {
+                return Ok(Some((bytes, None)));
+            }
+        }
+        // 2. Check copied local image file URL (preserves GIF/WebP/PNG/JPG + filename label!)
+        let paths = read_pasteboard_file_urls(&pb);
+        for raw_path in paths {
+            let p = Path::new(&raw_path);
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if matches!(
+                ext.as_str(),
+                "gif"
+                    | "png"
+                    | "jpg"
+                    | "jpeg"
+                    | "webp"
+                    | "heic"
+                    | "bmp"
+                    | "tif"
+                    | "tiff"
+                    | "mp4"
+                    | "mov"
+                    | "m4v"
+            ) {
+                if let Ok(bytes) = std::fs::read(p) {
+                    if !bytes.is_empty() {
+                        let label = p
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        return Ok(Some((bytes, label)));
+                    }
+                }
+            }
+        }
+        // 3. Fallback to PNG / TIFF image data on pasteboard
+        let png_type = unsafe { NSPasteboardTypePNG };
+        if let Some(data) = pb.dataForType(png_type) {
+            let bytes = data.to_vec();
+            if !bytes.is_empty() {
+                return Ok(Some((bytes, None)));
+            }
+        }
+        let tiff_type = unsafe { NSPasteboardTypeTIFF };
+        if let Some(data) = pb.dataForType(tiff_type) {
+            let bytes = data.to_vec();
+            if !bytes.is_empty() {
+                return Ok(Some((bytes, None)));
+            }
+        }
+        Ok(None)
+    })
 }
 
 pub fn save_png_dialog(default_name: &str) -> Option<String> {
