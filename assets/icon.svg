@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- Background squircle (Color 1: #12141A) -->
+  <path d="
+    M 374,100
+    L 650,100
+    C 870,100 924,154 924,374
+    L 924,650
+    C 924,870 870,924 650,924
+    L 374,924
+    C 154,924 100,870 100,650
+    L 100,374
+    C 100,154 154,100 374,100 Z
+  " fill="#12141A"/>
+
+  <!-- Centered minimal card pair -->
+  <g transform="translate(22 0)">
+    <!-- Back card (Color 2: #C9BBA8) -->
+    <rect x="294" y="274" width="356" height="444" rx="64" fill="#C9BBA8" transform="rotate(-14 472 520)"/>
+    <!-- Front card (Color 3: #FFFFFF) -->
+    <rect x="372" y="308" width="368" height="452" rx="66" fill="#FFFFFF"/>
+    <!-- Two simple content lines (reuse Color 1: #12141A) -->
+    <rect x="444" y="458" width="224" height="44" rx="22" fill="#12141A"/>
+    <rect x="444" y="544" width="142" height="44" rx="22" fill="#12141A"/>
+  </g>
+</svg>
