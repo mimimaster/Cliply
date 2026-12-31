@@ -335,26 +335,47 @@ pub fn set_window_appearance(handle: RawWindowHandle, theme_mode: ThemeMode) {
     let _ = (handle, theme_mode);
 }
 
-pub fn configure_picker_window(handle: RawWindowHandle, glass: bool, theme_mode: ThemeMode) {
+pub fn set_window_opacity(handle: RawWindowHandle, glass: bool, opacity: f32) {
     #[cfg(target_os = "macos")]
-    macos::configure_picker_window(handle, glass, theme_mode);
+    macos::set_window_opacity(handle, glass, opacity);
     #[cfg(target_os = "windows")]
-    windows::configure_picker_window(handle, glass, theme_mode);
+    windows::set_window_opacity(handle, glass, opacity);
     #[cfg(target_os = "linux")]
-    linux::configure_picker_window(handle, glass, theme_mode);
+    linux::set_window_opacity(handle, glass, opacity);
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-    let _ = (handle, glass, theme_mode);
+    let _ = (handle, glass, opacity);
 }
 
-pub fn configure_manager_window(handle: RawWindowHandle, glass: bool, theme_mode: ThemeMode) {
+pub fn configure_picker_window(
+    handle: RawWindowHandle,
+    glass: bool,
+    opacity: f32,
+    theme_mode: ThemeMode,
+) {
     #[cfg(target_os = "macos")]
-    macos::configure_manager_window(handle, glass, theme_mode);
+    macos::configure_picker_window(handle, glass, opacity, theme_mode);
     #[cfg(target_os = "windows")]
-    windows::configure_manager_window(handle, glass, theme_mode);
+    windows::configure_picker_window(handle, glass, opacity, theme_mode);
     #[cfg(target_os = "linux")]
-    linux::configure_manager_window(handle, glass, theme_mode);
+    linux::configure_picker_window(handle, glass, opacity, theme_mode);
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-    let _ = (handle, glass, theme_mode);
+    let _ = (handle, glass, opacity, theme_mode);
+}
+
+pub fn configure_manager_window(
+    handle: RawWindowHandle,
+    glass: bool,
+    opacity: f32,
+    theme_mode: ThemeMode,
+) {
+    #[cfg(target_os = "macos")]
+    macos::configure_manager_window(handle, glass, opacity, theme_mode);
+    #[cfg(target_os = "windows")]
+    windows::configure_manager_window(handle, glass, opacity, theme_mode);
+    #[cfg(target_os = "linux")]
+    linux::configure_manager_window(handle, glass, opacity, theme_mode);
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    let _ = (handle, glass, opacity, theme_mode);
 }
 
 pub fn make_thumbnail_png(bytes: &[u8], max_px: u32) -> Result<(Vec<u8>, u32, u32), String> {

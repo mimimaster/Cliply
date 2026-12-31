@@ -377,7 +377,14 @@ pub fn set_window_appearance(handle: RawWindowHandle, theme_mode: ThemeMode) {
     }
 }
 
-pub fn configure_picker_window(handle: RawWindowHandle, glass: bool, theme_mode: ThemeMode) {
+pub fn set_window_opacity(_handle: RawWindowHandle, _glass: bool, _opacity: f32) {}
+
+pub fn configure_picker_window(
+    handle: RawWindowHandle,
+    glass: bool,
+    _opacity: f32,
+    theme_mode: ThemeMode,
+) {
     let RawWindowHandle::Win32(win32) = handle else {
         return;
     };
@@ -409,7 +416,12 @@ pub fn configure_picker_window(handle: RawWindowHandle, glass: bool, theme_mode:
     }
 }
 
-pub fn configure_manager_window(handle: RawWindowHandle, glass: bool, theme_mode: ThemeMode) {
+pub fn configure_manager_window(
+    handle: RawWindowHandle,
+    glass: bool,
+    _opacity: f32,
+    theme_mode: ThemeMode,
+) {
     let RawWindowHandle::Win32(win32) = handle else {
         return;
     };

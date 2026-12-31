@@ -781,12 +781,16 @@ void cliply_set_window_appearance(void *ns_view_ptr, int theme_mode) {
     }
 }
 
+static const void *kCliplyGlassBackdropKey = &kCliplyGlassBackdropKey;
+
 /// Applies native macOS 26 Liquid Glass (`NSGlassEffectView`) behind the softbuffer
 /// layer WITHOUT replacing `window.contentView` (`WinitView`), preserving winit's
 /// `WindowDelegate::view()` invariant and falling back to `NSVisualEffectView` on macOS 14–15.
-/// Passing `enable_glass == 0` leaves opaque Inkstone windows untouched.
-void cliply_apply_window_material(void *ns_view_ptr, int enable_glass, double corner_radius) {
-    if (!enable_glass || !ns_view_ptr) {
+/// When `enable_glass == 0`, syncs `opaque`/`backgroundColor`/shadow for solid or translucent
+/// Inkstone windows (including restoring native shadow on `transparent(true)` manager windows).
+void cliply_apply_window_material(
+    void *ns_view_ptr, int enable_glass, double corner_radius, double opacity) {
+    if (!ns_view_ptr) {
         return;
     }
     @autoreleasepool {
@@ -795,9 +799,35 @@ void cliply_apply_window_material(void *ns_view_ptr, int enable_glass, double co
         if (!window) {
             return;
         }
-        static const void *kGlassInstalledKey = &kGlassInstalledKey;
-        NSView *existing = objc_getAssociatedObject(window, kGlassInstalledKey);
+        CGFloat clamped_alpha = (CGFloat)(opacity < 0.0 ? 0.0 : (opacity > 1.0 ? 1.0 : opacity));
+        if (!enable_glass) {
+            if (opacity >= 0.999) {
+                if (corner_radius <= 0.0) {
+                    [window setOpaque:YES];
+                    [window setBackgroundColor:[NSColor windowBackgroundColor]];
+                    [window setHasShadow:YES];
+                    [window invalidateShadow];
+                }
+                return;
+            }
+            [window setOpaque:NO];
+            [window setBackgroundColor:[NSColor clearColor]];
+            if (corner_radius > 0.0) {
+                [window setStyleMask:NSWindowStyleMaskBorderless];
+                winitView.wantsLayer = YES;
+                if (winitView.layer) {
+                    winitView.layer.cornerRadius = (CGFloat)corner_radius;
+                    winitView.layer.cornerCurve = kCACornerCurveContinuous;
+                    winitView.layer.masksToBounds = YES;
+                }
+            }
+            [window setHasShadow:YES];
+            [window invalidateShadow];
+            return;
+        }
+        NSView *existing = objc_getAssociatedObject(window, kCliplyGlassBackdropKey);
         if (existing) {
+            existing.alphaValue = clamped_alpha;
             Class glassBase = NSClassFromString(@"NSGlassEffectView");
             if (glassBase != Nil && [existing isKindOfClass:glassBase]) {
                 SEL selCornerRadius = NSSelectorFromString(@"setCornerRadius:");
@@ -865,6 +895,7 @@ void cliply_apply_window_material(void *ns_view_ptr, int enable_glass, double co
             backdrop = fx;
         }
 
+        backdrop.alphaValue = clamped_alpha;
         // macOS 26 NSGlassEffectView renders its own native rounded glass edge/elevation;
         // disabling AppKit's rectangular borderless shadow avoids a square outer rim.
         [window setHasShadow:!(using_liquid_glass && corner_radius > 0.0)];
@@ -878,6 +909,36 @@ void cliply_apply_window_material(void *ns_view_ptr, int enable_glass, double co
         dispatch_async(dispatch_get_main_queue(), ^{
             [weakWin invalidateShadow];
         });
-        objc_setAssociatedObject(window, kGlassInstalledKey, backdrop, OBJC_ASSOCIATION_ASSIGN);
+        objc_setAssociatedObject(
+            window, kCliplyGlassBackdropKey, backdrop, OBJC_ASSOCIATION_ASSIGN);
+    }
+}
+
+void cliply_set_window_opacity(void *ns_view_ptr, int enable_glass, double opacity) {
+    if (!ns_view_ptr) {
+        return;
+    }
+    @autoreleasepool {
+        NSView *winitView = (__bridge NSView *)ns_view_ptr;
+        NSWindow *window = [winitView window];
+        if (!window) {
+            return;
+        }
+        CGFloat clamped = (CGFloat)(opacity < 0.0 ? 0.0 : (opacity > 1.0 ? 1.0 : opacity));
+        if (!enable_glass) {
+            BOOL is_opaque = opacity >= 0.999;
+            if (([window isOpaque] != is_opaque) || ![window hasShadow]) {
+                [window setOpaque:is_opaque];
+                [window setBackgroundColor:is_opaque ? [NSColor windowBackgroundColor]
+                                                     : [NSColor clearColor]];
+                [window setHasShadow:YES];
+                [window invalidateShadow];
+            }
+            return;
+        }
+        NSView *backdrop = objc_getAssociatedObject(window, kCliplyGlassBackdropKey);
+        if (backdrop) {
+            backdrop.alphaValue = clamped;
+        }
     }
 }

@@ -12,7 +12,8 @@ use cpui_desktop::{Event as HotkeyEvent, GlobalShortcuts};
 
 use crate::contracts::{
     now_ms, AppSettings, ClearScope, IngestOutcome, IngestRejectReason, ItemDetail, PanelStyle,
-    PasteTarget, QueryRequest, TrayClickAction, APP_ID, PREVIEW_MAX_PX, THUMB_MAX_PX,
+    PasteTarget, QueryRequest, TrayClickAction, APP_ID, MAX_WINDOW_OPACITY, MIN_WINDOW_OPACITY,
+    PREVIEW_MAX_PX, THUMB_MAX_PX,
 };
 use crate::media::{decode_png_to_bitmap_bounded, BoundedBitmapCache};
 use crate::platform::instance::{
@@ -74,7 +75,8 @@ enum BgEvent {
 struct SettingsApplyOutcome {
     saved: bool,
     style_changed: bool,
-    theme_changed: bool,
+    reopen_manager: bool,
+    appearance_changed: bool,
     font_changed: bool,
 }
 
@@ -303,6 +305,9 @@ pub struct CliplyApp {
     pending_open_manager: bool,
     pending_open_manager_tab: Option<ManagerTab>,
     pending_reopen_manager_tab: Option<ManagerTab>,
+    pending_reopen_manager_pos: Option<(f32, f32)>,
+    pending_reopen_manager_size: Option<(f32, f32)>,
+    pending_reopen_manager_toast: Option<String>,
     pending_relaunch_to_settings: bool,
     quota_warning: Option<String>,
     tx: Sender<BgEvent>,
@@ -345,6 +350,9 @@ impl CliplyApp {
             pending_open_manager: false,
             pending_open_manager_tab: None,
             pending_reopen_manager_tab: None,
+            pending_reopen_manager_pos: None,
+            pending_reopen_manager_size: None,
+            pending_reopen_manager_toast: None,
             pending_relaunch_to_settings: false,
             quota_warning: None,
             tx,
@@ -800,8 +808,12 @@ impl CliplyApp {
         self.paste_target = platform::record_paste_target();
         self.failed_thumbs.clear();
         let settings = self.store.settings();
-        let is_glass = settings.panel_style == PanelStyle::LiquidGlass;
-        let (light, dark) = themes_for_appearance(settings.panel_style, settings.theme_mode);
+        let is_transparent = settings.uses_transparent_window();
+        let (light, dark) = themes_for_appearance(
+            settings.panel_style,
+            settings.theme_mode,
+            settings.opacity_factor(),
+        );
         let (ox, oy) =
             platform::picker_origin(PICKER_WIDTH, PICKER_HEIGHT, self.saved_picker_origin);
         let mut state = PickerState::new();
@@ -812,7 +824,7 @@ impl CliplyApp {
             picker_window(),
             Options::new("Cliply")
                 .decorations(false)
-                .transparent(is_glass)
+                .transparent(is_transparent)
                 .always_on_top(true)
                 .skip_taskbar(true)
                 .resizable(false)
@@ -839,21 +851,50 @@ impl CliplyApp {
         }
     }
 
+    fn manager_uses_transparent_window(settings: &AppSettings) -> bool {
+        // On macOS and Linux, keep the manager window alpha-capable even at 100% Inkstone
+        // so dragging opacity across 100% <-> <100% updates live without tearing down the window.
+        // On Windows, `transparent(true)` removes system decorations, so keep solid 100% opaque.
+        if cfg!(target_os = "windows") {
+            settings.uses_transparent_window()
+        } else {
+            true
+        }
+    }
+
+    fn manager_window_options(
+        settings: &AppSettings,
+        pos: Option<(f32, f32)>,
+        size: Option<(f32, f32)>,
+    ) -> Options {
+        let is_transparent = Self::manager_uses_transparent_window(settings);
+        let (light, dark) = themes_for_appearance(
+            settings.panel_style,
+            settings.theme_mode,
+            settings.opacity_factor(),
+        );
+        let (w, h) = size.unwrap_or((MANAGER_WIDTH as f32, MANAGER_HEIGHT as f32));
+        let mut opts = Options::new("Cliply")
+            .integrated_title_bar(true)
+            .transparent(is_transparent)
+            .size(w.max(720.0), h.max(480.0))
+            .min_size(720.0, 480.0)
+            .focused(true)
+            .themes(light, dark);
+        if let Some((x, y)) = pos {
+            opts = opts.position(x, y);
+        }
+        opts
+    }
+
     fn open_manager(&mut self, app: &mut AppControl<'_>) {
         self.failed_thumbs.clear();
         let settings = self.store.settings();
-        let is_glass = settings.panel_style == PanelStyle::LiquidGlass;
-        let (light, dark) = themes_for_appearance(settings.panel_style, settings.theme_mode);
+        let reopen_pos = self.pending_reopen_manager_pos.take();
+        let reopen_size = self.pending_reopen_manager_size.take();
+        let opts = Self::manager_window_options(&settings, reopen_pos, reopen_size);
         if self.manager.is_some() {
-            app.open_window(
-                manager_window(),
-                Options::new("Cliply — 管理面板")
-                    .transparent(is_glass)
-                    .size(MANAGER_WIDTH as f32, MANAGER_HEIGHT as f32)
-                    .min_size(720.0, 480.0)
-                    .focused(true)
-                    .themes(light, dark),
-            );
+            app.open_window(manager_window(), opts);
             return;
         }
         let stats = self.store.stats().unwrap_or_default();
@@ -867,15 +908,7 @@ impl CliplyApp {
             self.update_state.clone(),
         ));
         self.refresh_manager();
-        app.open_window(
-            manager_window(),
-            Options::new("Cliply — 管理面板")
-                .transparent(is_glass)
-                .size(MANAGER_WIDTH as f32, MANAGER_HEIGHT as f32)
-                .min_size(720.0, 480.0)
-                .focused(true)
-                .themes(light, dark),
-        );
+        app.open_window(manager_window(), opts);
     }
 
     fn close_manager(&mut self, app: Option<&mut AppControl<'_>>) {
@@ -1104,7 +1137,15 @@ impl CliplyApp {
         res
     }
 
-    fn apply_settings(&mut self, mut next: AppSettings) -> SettingsApplyOutcome {
+    fn apply_settings(&mut self, next: AppSettings) -> SettingsApplyOutcome {
+        self.apply_settings_inner(next, true)
+    }
+
+    fn apply_settings_inner(
+        &mut self,
+        mut next: AppSettings,
+        show_toast: bool,
+    ) -> SettingsApplyOutcome {
         let prev = self.store.settings();
         next.sanitize();
         let mut warning: Option<String> = None;
@@ -1133,14 +1174,26 @@ impl CliplyApp {
         match self.store.update_settings(next.clone()) {
             Ok(saved) => {
                 let style_changed = saved.panel_style != prev.panel_style;
+                let transparency_changed = Self::manager_uses_transparent_window(&saved)
+                    != Self::manager_uses_transparent_window(&prev);
+                let reopen_manager = style_changed || transparency_changed;
                 let theme_changed = saved.theme_mode != prev.theme_mode;
+                let opacity_changed = saved.window_opacity != prev.window_opacity;
+                let appearance_changed = theme_changed || opacity_changed;
                 let font_changed = saved.custom_font != prev.custom_font;
+                let tray_changed = saved.paused != prev.paused
+                    || saved.skipped_update_version != prev.skipped_update_version;
+                let quota_changed = saved.max_items != prev.max_items
+                    || saved.retention_days != prev.retention_days
+                    || saved.max_disk_mb != prev.max_disk_mb;
                 let preview_disabled = prev.show_image_preview && !saved.show_image_preview;
                 let preview_enabled = !prev.show_image_preview && saved.show_image_preview;
                 if let Ok(mut guard) = self.shared_settings.lock() {
                     *guard = saved.clone();
                 }
-                self.refresh_tray_menu();
+                if tray_changed {
+                    self.refresh_tray_menu();
+                }
                 if saved.sync != prev.sync {
                     self.reconcile_sync(&saved, self.waker.clone());
                 }
@@ -1155,24 +1208,33 @@ impl CliplyApp {
                 if let Some(m) = self.manager.as_mut() {
                     m.settings_draft = saved.clone();
                     m.sync_status = sync_snap;
-                    m.pending_eviction_preview = self
-                        .store
-                        .estimate_eviction(saved.max_items, saved.retention_days, saved.max_disk_mb)
-                        .ok();
-                    m.toast_message = Some(if let Some(warn) = warning {
-                        warn
-                    } else if style_changed || theme_changed {
-                        "已切换界面外观".to_string()
-                    } else if font_changed {
-                        "正在应用字体…".to_string()
-                    } else {
-                        "设置已保存".to_string()
-                    });
+                    if quota_changed {
+                        m.pending_eviction_preview = self
+                            .store
+                            .estimate_eviction(
+                                saved.max_items,
+                                saved.retention_days,
+                                saved.max_disk_mb,
+                            )
+                            .ok();
+                    }
+                    if let Some(warn) = warning {
+                        m.toast_message = Some(warn);
+                    } else if show_toast {
+                        if style_changed || theme_changed {
+                            m.toast_message = Some("已切换界面外观".to_string());
+                        } else if font_changed {
+                            m.toast_message = Some("正在应用字体…".to_string());
+                        } else if !opacity_changed {
+                            m.toast_message = Some("设置已保存".to_string());
+                        }
+                    }
                 }
                 SettingsApplyOutcome {
                     saved: true,
                     style_changed,
-                    theme_changed,
+                    reopen_manager,
+                    appearance_changed,
                     font_changed,
                 }
             }
@@ -1185,7 +1247,8 @@ impl CliplyApp {
                 SettingsApplyOutcome {
                     saved: false,
                     style_changed: false,
-                    theme_changed: false,
+                    reopen_manager: false,
+                    appearance_changed: false,
                     font_changed: false,
                 }
             }
@@ -1569,10 +1632,13 @@ impl App for CliplyApp {
                 app.waker().wake();
             } else if let Some(tab) = self.pending_reopen_manager_tab.take() {
                 // Phase 2: open fresh window with updated `transparent`, `themes`, and `NSAppearance`.
+                let toast = self.pending_reopen_manager_toast.take();
                 self.open_manager(app);
                 if let Some(m) = self.manager.as_mut() {
                     m.tab = tab;
-                    m.toast_message = Some("已切换界面外观".to_string());
+                    if let Some(msg) = toast {
+                        m.toast_message = Some(msg);
+                    }
                 }
             }
         }
@@ -1602,6 +1668,7 @@ impl App for CliplyApp {
             let show_image_preview = settings.show_image_preview;
             let panel_style = settings.panel_style;
             let theme_mode = settings.theme_mode;
+            let window_opacity = settings.window_opacity;
             let ignore_next = self.ignore_next_once.load(Ordering::Acquire);
             let ax_trusted = platform::ax_is_trusted();
             let quota_warn = self.quota_warning.clone();
@@ -1619,6 +1686,7 @@ impl App for CliplyApp {
                         ax_trusted,
                         panel_style,
                         theme_mode,
+                        window_opacity,
                         quota_warning: quota_warn.as_deref(),
                     },
                 ),
@@ -1838,23 +1906,78 @@ impl App for CliplyApp {
                         if let Some(w) = self.waker.as_ref() {
                             w.wake();
                         }
-                    } else if outcome.style_changed {
+                    } else if outcome.reopen_manager {
+                        // Sync CPUI's shared Runner themes BEFORE closing so the newly opened
+                        // window inherits the updated Theme (CPUI ignores `Options::themes` on
+                        // secondary windows opened via `AppControl::open_window`).
+                        let saved = self.store.settings();
+                        let (light, dark) = themes_for_appearance(
+                            saved.panel_style,
+                            saved.theme_mode,
+                            saved.opacity_factor(),
+                        );
+                        ui.set_themes(light, dark);
                         if let Some(tab) = self.manager.as_ref().map(|m| m.tab) {
                             self.pending_reopen_manager_tab = Some(tab);
+                            self.pending_reopen_manager_pos = ui.window_position();
+                            self.pending_reopen_manager_size = Some(ui.window_size());
+                            self.pending_reopen_manager_toast = outcome
+                                .style_changed
+                                .then(|| "已切换界面外观".to_string());
                         }
                         self.close_manager(None);
                         ui.close_window();
                         if let Some(w) = self.waker.as_ref() {
                             w.wake();
                         }
-                    } else if outcome.theme_changed {
+                    } else if outcome.appearance_changed {
                         let saved = self.store.settings();
-                        let (light, dark) =
-                            themes_for_appearance(saved.panel_style, saved.theme_mode);
+                        let (light, dark) = themes_for_appearance(
+                            saved.panel_style,
+                            saved.theme_mode,
+                            saved.opacity_factor(),
+                        );
                         ui.set_themes(light, dark);
                         if let Ok(handle) = ui.window_handle() {
                             platform::set_window_appearance(handle.as_raw(), saved.theme_mode);
+                            platform::set_window_opacity(
+                                handle.as_raw(),
+                                saved.panel_style == PanelStyle::LiquidGlass,
+                                saved.opacity_factor(),
+                            );
                         }
+                    }
+                }
+                ManagerAction::PreviewOpacity(opacity) => {
+                    let saved = self.store.settings();
+                    if Self::manager_uses_transparent_window(&saved) {
+                        let factor = f32::from(
+                            opacity.clamp(MIN_WINDOW_OPACITY, MAX_WINDOW_OPACITY),
+                        ) / 100.0;
+                        let (light, dark) = themes_for_appearance(
+                            saved.panel_style,
+                            saved.theme_mode,
+                            factor,
+                        );
+                        ui.set_themes(light, dark);
+                        if let Ok(handle) = ui.window_handle() {
+                            platform::set_window_opacity(
+                                handle.as_raw(),
+                                saved.panel_style == PanelStyle::LiquidGlass,
+                                factor,
+                            );
+                        }
+                    }
+                }
+                ManagerAction::ToggleSidebar => {
+                    if let Some(collapsed) = self
+                        .manager
+                        .as_ref()
+                        .map(|m| m.settings_draft.sidebar_collapsed)
+                    {
+                        let mut next = self.store.settings();
+                        next.sidebar_collapsed = collapsed;
+                        let _ = self.apply_settings_inner(next, false);
                     }
                 }
                 ManagerAction::ImportFont(path) => match self.store.import_custom_font(&path) {
@@ -2130,7 +2253,7 @@ pub fn run_app() -> Result<(), cpui::Error> {
         }
     };
     let s = store.settings();
-    let (light, dark) = themes_for_appearance(s.panel_style, s.theme_mode);
+    let (light, dark) = themes_for_appearance(s.panel_style, s.theme_mode, s.opacity_factor());
     let mut options = Options::new("Cliply").app_id(APP_ID).themes(light, dark);
     if let Some(font_path) = s
         .custom_font

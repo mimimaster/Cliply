@@ -1774,7 +1774,14 @@ pub fn window_origin(handle: RawWindowHandle) -> Option<(f32, f32)> {
 
 pub fn set_window_appearance(_handle: RawWindowHandle, _theme_mode: ThemeMode) {}
 
-pub fn configure_picker_window(handle: RawWindowHandle, _glass: bool, _theme_mode: ThemeMode) {
+pub fn set_window_opacity(_handle: RawWindowHandle, _glass: bool, _opacity: f32) {}
+
+pub fn configure_picker_window(
+    handle: RawWindowHandle,
+    _glass: bool,
+    _opacity: f32,
+    _theme_mode: ThemeMode,
+) {
     let Some(win) = x11_window_from_handle(handle) else {
         return;
     };
@@ -1820,7 +1827,13 @@ pub fn configure_picker_window(handle: RawWindowHandle, _glass: bool, _theme_mod
     let _ = conn.flush();
 }
 
-pub fn configure_manager_window(_handle: RawWindowHandle, _glass: bool, _theme_mode: ThemeMode) {}
+pub fn configure_manager_window(
+    _handle: RawWindowHandle,
+    _glass: bool,
+    _opacity: f32,
+    _theme_mode: ThemeMode,
+) {
+}
 
 // ---------------------------------------------------------------------------
 // Images & Thumbnails (Pure Rust bounded PNG path)

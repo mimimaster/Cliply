@@ -129,7 +129,9 @@ extern "C" {
         ns_view_ptr: *mut c_void,
         enable_glass: c_int,
         corner_radius: f64,
+        opacity: f64,
     );
+    fn cliply_set_window_opacity(ns_view_ptr: *mut c_void, enable_glass: c_int, opacity: f64);
 }
 
 pub fn disable_autofill() {
@@ -256,7 +258,25 @@ pub fn set_window_appearance(handle: RawWindowHandle, theme_mode: ThemeMode) {
     }
 }
 
-pub fn configure_picker_window(handle: RawWindowHandle, glass: bool, theme_mode: ThemeMode) {
+pub fn set_window_opacity(handle: RawWindowHandle, glass: bool, opacity: f32) {
+    let RawWindowHandle::AppKit(appkit) = handle else {
+        return;
+    };
+    unsafe {
+        cliply_set_window_opacity(
+            appkit.ns_view.as_ptr(),
+            c_int::from(glass),
+            f64::from(opacity),
+        );
+    }
+}
+
+pub fn configure_picker_window(
+    handle: RawWindowHandle,
+    glass: bool,
+    opacity: f32,
+    theme_mode: ThemeMode,
+) {
     let RawWindowHandle::AppKit(appkit) = handle else {
         return;
     };
@@ -276,13 +296,16 @@ pub fn configure_picker_window(handle: RawWindowHandle, glass: bool, theme_mode:
                 | NSWindowCollectionBehavior::IgnoresCycle
                 | NSWindowCollectionBehavior::Transient,
         );
-        if glass {
-            cliply_apply_window_material(view_ptr, 1, 14.0);
-        }
+        cliply_apply_window_material(view_ptr, c_int::from(glass), 14.0, f64::from(opacity));
     }
 }
 
-pub fn configure_manager_window(handle: RawWindowHandle, glass: bool, theme_mode: ThemeMode) {
+pub fn configure_manager_window(
+    handle: RawWindowHandle,
+    glass: bool,
+    opacity: f32,
+    theme_mode: ThemeMode,
+) {
     let RawWindowHandle::AppKit(appkit) = handle else {
         return;
     };
@@ -290,9 +313,7 @@ pub fn configure_manager_window(handle: RawWindowHandle, glass: bool, theme_mode
     unsafe {
         cliply_enable_first_mouse(view_ptr);
         cliply_set_window_appearance(view_ptr, theme_mode_code(theme_mode));
-        if glass {
-            cliply_apply_window_material(view_ptr, 1, 0.0);
-        }
+        cliply_apply_window_material(view_ptr, c_int::from(glass), 0.0, f64::from(opacity));
     }
 }
 

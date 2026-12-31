@@ -1,6 +1,6 @@
 use cpui::{Color, Theme};
 
-use crate::contracts::{PanelStyle, ThemeMode};
+use crate::contracts::{PanelStyle, ThemeMode, MIN_WINDOW_OPACITY};
 
 /// Inkstone surface palette aligned with `inkstone-kit/packages/tokens/src/tokens.json`.
 /// Regions separate strictly by stepped surface fills and subtle wash opacity —
@@ -104,8 +104,17 @@ pub fn glass_ink_palette() -> InkPalette {
     }
 }
 
-pub fn palette_for_style(is_dark: bool, style: PanelStyle) -> InkPalette {
-    match style {
+fn scale_surface_alpha(color: Color, factor: f32) -> Color {
+    color.alpha((color.a * factor).clamp(0.0, 1.0))
+}
+
+fn clamp_opacity(opacity: f32) -> f32 {
+    opacity.clamp(f32::from(MIN_WINDOW_OPACITY) / 100.0, 1.0)
+}
+
+pub fn palette_for_style(is_dark: bool, style: PanelStyle, opacity: f32) -> InkPalette {
+    let factor = clamp_opacity(opacity);
+    let mut palette = match style {
         PanelStyle::Inkstone => palette_for(is_dark),
         PanelStyle::LiquidGlass => {
             if is_dark {
@@ -114,17 +123,31 @@ pub fn palette_for_style(is_dark: bool, style: PanelStyle) -> InkPalette {
                 glass_paper_palette()
             }
         }
+    };
+    if factor < 1.0 {
+        palette.s1 = scale_surface_alpha(palette.s1, factor);
+        palette.s2 = scale_surface_alpha(palette.s2, factor);
+        palette.s3 = scale_surface_alpha(palette.s3, factor);
+        palette.s4 = scale_surface_alpha(palette.s4, factor);
     }
+    palette
 }
 
 pub fn themes_for_style(style: PanelStyle) -> (Theme, Theme) {
-    themes_for_appearance(style, ThemeMode::System)
+    themes_for_appearance(style, ThemeMode::System, 1.0)
 }
 
-pub fn themes_for_appearance(style: PanelStyle, mode: ThemeMode) -> (Theme, Theme) {
+pub fn themes_for_appearance(style: PanelStyle, mode: ThemeMode, opacity: f32) -> (Theme, Theme) {
+    let factor = clamp_opacity(opacity);
     let (light, dark) = match style {
-        PanelStyle::Inkstone => (paper_theme(), ink_theme()),
-        PanelStyle::LiquidGlass => (glass_paper_theme(), glass_ink_theme()),
+        PanelStyle::Inkstone => (
+            paper_theme_with_opacity(factor),
+            ink_theme_with_opacity(factor),
+        ),
+        PanelStyle::LiquidGlass => (
+            glass_paper_theme_with_opacity(factor),
+            glass_ink_theme_with_opacity(factor),
+        ),
     };
     match mode {
         ThemeMode::System => (light, dark),
@@ -134,12 +157,17 @@ pub fn themes_for_appearance(style: PanelStyle, mode: ThemeMode) -> (Theme, Them
 }
 
 pub fn glass_paper_theme() -> Theme {
-    let p = glass_paper_palette();
+    glass_paper_theme_with_opacity(1.0)
+}
+
+fn glass_paper_theme_with_opacity(opacity: f32) -> Theme {
+    let p = palette_for_style(false, PanelStyle::LiquidGlass, opacity);
     let mut t = paper_theme();
     // Use white RGB with alpha 0 so `Theme::is_dark()` (luminance < 0.5) stays `false`
     // and CPUI text antialiasing targets light glass backgrounds.
     t.background = Color::hex(0xffffff).alpha(0.0);
-    t.surface = p.s4;
+    // Keep overlay/control surface at base glass opacity so selects, toasts, and pills stay legible.
+    t.surface = glass_paper_palette().s4;
     t.muted = p.s1;
     t.foreground = p.t1;
     t.muted_foreground = p.t3;
@@ -158,7 +186,11 @@ pub fn glass_paper_theme() -> Theme {
 }
 
 pub fn glass_ink_theme() -> Theme {
-    let p = glass_ink_palette();
+    glass_ink_theme_with_opacity(1.0)
+}
+
+fn glass_ink_theme_with_opacity(opacity: f32) -> Theme {
+    let p = palette_for_style(true, PanelStyle::LiquidGlass, opacity);
     let mut t = ink_theme();
     t.background = Color::hex(0x000000).alpha(0.0);
     t.surface = Color::hex(0xffffff).alpha(0.16);
@@ -178,10 +210,19 @@ pub fn glass_ink_theme() -> Theme {
 }
 
 pub fn paper_theme() -> Theme {
-    let p = paper_palette();
+    paper_theme_with_opacity(1.0)
+}
+
+fn paper_theme_with_opacity(opacity: f32) -> Theme {
+    let p = palette_for_style(false, PanelStyle::Inkstone, opacity);
     let mut t = Theme::light();
-    t.background = p.s2;
-    t.surface = p.s3;
+    t.background = if opacity < 1.0 {
+        Color::hex(0xffffff).alpha(0.0)
+    } else {
+        p.s2
+    };
+    // Keep popup/select/toast/slider-thumb surfaces opaque so overlays never bleed into content below.
+    t.surface = paper_palette().s3;
     t.muted = p.s1;
     t.foreground = p.t1;
     t.muted_foreground = p.t3;
@@ -201,7 +242,11 @@ pub fn paper_theme() -> Theme {
     t.success = p.pine;
     t.ring = p.zhu.alpha(0.45);
     t.selection = p.zhu_wash;
-    t.shadow = Color::hex(0x1b1b19).alpha(0.06);
+    t.shadow = if opacity < 1.0 {
+        Color::hex(0x000000).alpha(0.0)
+    } else {
+        Color::hex(0x1b1b19).alpha(0.06)
+    };
     t.radius_sm = 5.0;
     t.radius = 8.0;
     t.radius_lg = 12.0;
@@ -212,10 +257,18 @@ pub fn paper_theme() -> Theme {
 }
 
 pub fn ink_theme() -> Theme {
-    let p = ink_palette();
+    ink_theme_with_opacity(1.0)
+}
+
+fn ink_theme_with_opacity(opacity: f32) -> Theme {
+    let p = palette_for_style(true, PanelStyle::Inkstone, opacity);
     let mut t = Theme::dark();
-    t.background = p.s2;
-    t.surface = p.s3;
+    t.background = if opacity < 1.0 {
+        Color::hex(0x000000).alpha(0.0)
+    } else {
+        p.s2
+    };
+    t.surface = ink_palette().s3;
     t.muted = p.s1;
     t.foreground = p.t1;
     t.muted_foreground = p.t3;
@@ -234,7 +287,11 @@ pub fn ink_theme() -> Theme {
     t.success = p.pine;
     t.ring = p.zhu.alpha(0.5);
     t.selection = p.zhu_wash;
-    t.shadow = Color::hex(0x000000).alpha(0.28);
+    t.shadow = if opacity < 1.0 {
+        Color::hex(0x000000).alpha(0.0)
+    } else {
+        Color::hex(0x000000).alpha(0.28)
+    };
     t.radius_sm = 5.0;
     t.radius = 8.0;
     t.radius_lg = 12.0;
@@ -252,9 +309,21 @@ mod tests {
     fn glass_light_theme_reports_light_luminance_and_mode_overrides_work() {
         assert!(!glass_paper_theme().is_dark());
         assert!(glass_ink_theme().is_dark());
-        let (l, d) = themes_for_appearance(PanelStyle::LiquidGlass, ThemeMode::Light);
+        let (l, d) = themes_for_appearance(PanelStyle::LiquidGlass, ThemeMode::Light, 1.0);
         assert!(!l.is_dark() && !d.is_dark());
-        let (l, d) = themes_for_appearance(PanelStyle::LiquidGlass, ThemeMode::Dark);
+        let (l, d) = themes_for_appearance(PanelStyle::LiquidGlass, ThemeMode::Dark, 0.30);
         assert!(l.is_dark() && d.is_dark());
+        assert!((l.surface.a - 0.16).abs() < 1e-4);
+        let (gl, _) = themes_for_appearance(PanelStyle::LiquidGlass, ThemeMode::Light, 0.30);
+        assert!((gl.surface.a - glass_paper_palette().s4.a).abs() < 1e-4);
+        let (il, id) = themes_for_appearance(PanelStyle::Inkstone, ThemeMode::System, 0.30);
+        assert!(!il.is_dark() && id.is_dark());
+        assert_eq!(il.background.a, 0.0);
+        assert_eq!(id.background.a, 0.0);
+        assert_eq!(il.surface.a, 1.0);
+        assert_eq!(id.surface.a, 1.0);
+        let p = palette_for_style(false, PanelStyle::Inkstone, 0.5);
+        assert!((p.s2.a - 0.5).abs() < 1e-4);
+        assert_eq!(p.t1.a, 1.0);
     }
 }

@@ -14,6 +14,10 @@ pub const DEFAULT_RETENTION_DAYS: u32 = 30;
 pub const DEFAULT_MAX_DISK_MB: u64 = 1024;
 pub const DEFAULT_MAX_ITEM_MB: u64 = 20;
 pub const MAX_CUSTOM_FONT_BYTES: u64 = 64 * 1024 * 1024;
+pub const MIN_WINDOW_OPACITY: u8 = 30;
+pub const MAX_WINDOW_OPACITY: u8 = 100;
+pub const DEFAULT_WINDOW_OPACITY: u8 = 100;
+pub const WINDOW_OPACITY_STEP: u8 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CustomFontEntry {
@@ -273,6 +277,8 @@ pub struct AppSettings {
     pub tray_click: TrayClickAction,
     pub panel_style: PanelStyle,
     pub theme_mode: ThemeMode,
+    pub window_opacity: u8,
+    pub sidebar_collapsed: bool,
     pub show_image_preview: bool,
     pub custom_font: Option<String>,
     pub launch_at_login: bool,
@@ -303,6 +309,8 @@ impl Default for AppSettings {
             tray_click: TrayClickAction::Picker,
             panel_style: PanelStyle::Inkstone,
             theme_mode: ThemeMode::System,
+            window_opacity: DEFAULT_WINDOW_OPACITY,
+            sidebar_collapsed: false,
             show_image_preview: true,
             custom_font: None,
             launch_at_login: false,
@@ -332,12 +340,26 @@ impl AppSettings {
         self.max_disk_mb.max(32) * 1024 * 1024
     }
 
+    pub fn opacity_factor(&self) -> f32 {
+        f32::from(
+            self.window_opacity
+                .clamp(MIN_WINDOW_OPACITY, MAX_WINDOW_OPACITY),
+        ) / 100.0
+    }
+
+    pub fn uses_transparent_window(&self) -> bool {
+        self.panel_style == PanelStyle::LiquidGlass || self.window_opacity < MAX_WINDOW_OPACITY
+    }
+
     pub fn sanitize(&mut self) {
         self.max_items = self.max_items.clamp(20, 1_000_000);
         self.retention_days = self.retention_days.clamp(1, 3650);
         self.max_disk_mb = self.max_disk_mb.clamp(32, 102_400);
         self.max_item_mb = self.max_item_mb.clamp(1, 200);
         self.poll_interval_ms = self.poll_interval_ms.clamp(100, 2000);
+        self.window_opacity = self
+            .window_opacity
+            .clamp(MIN_WINDOW_OPACITY, MAX_WINDOW_OPACITY);
         if self.picker_shortcut.trim().is_empty() {
             self.picker_shortcut = "mod-shift-v".to_string();
         }
@@ -740,13 +762,17 @@ mod tests {
         let legacy: AppSettings = serde_json::from_str(r#"{"max_items": 250}"#).unwrap();
         assert_eq!(legacy.panel_style, PanelStyle::Inkstone);
         assert_eq!(legacy.theme_mode, ThemeMode::System);
+        assert_eq!(legacy.window_opacity, DEFAULT_WINDOW_OPACITY);
+        assert!(!legacy.sidebar_collapsed);
         assert!(legacy.show_image_preview);
         assert_eq!(legacy.custom_font, None);
         assert_eq!(legacy.max_items, 250);
 
-        let glass = AppSettings {
+        let mut glass = AppSettings {
             panel_style: PanelStyle::LiquidGlass,
             theme_mode: ThemeMode::Light,
+            window_opacity: 75,
+            sidebar_collapsed: true,
             show_image_preview: false,
             custom_font: Some("LXGWWenKai.ttf".to_string()),
             ..Default::default()
@@ -754,12 +780,23 @@ mod tests {
         let raw = serde_json::to_string(&glass).unwrap();
         assert!(raw.contains(r#""panel_style":"liquid_glass""#));
         assert!(raw.contains(r#""theme_mode":"light""#));
+        assert!(raw.contains(r#""window_opacity":75"#));
+        assert!(raw.contains(r#""sidebar_collapsed":true"#));
         assert!(raw.contains(r#""show_image_preview":false"#));
         assert!(raw.contains(r#""custom_font":"LXGWWenKai.ttf""#));
         let restored: AppSettings = serde_json::from_str(&raw).unwrap();
         assert_eq!(restored.panel_style, PanelStyle::LiquidGlass);
         assert_eq!(restored.theme_mode, ThemeMode::Light);
+        assert_eq!(restored.window_opacity, 75);
+        assert!(restored.sidebar_collapsed);
         assert!(!restored.show_image_preview);
         assert_eq!(restored.custom_font.as_deref(), Some("LXGWWenKai.ttf"));
+
+        glass.window_opacity = 5;
+        glass.sanitize();
+        assert_eq!(glass.window_opacity, MIN_WINDOW_OPACITY);
+        glass.window_opacity = 200;
+        glass.sanitize();
+        assert_eq!(glass.window_opacity, MAX_WINDOW_OPACITY);
     }
 }

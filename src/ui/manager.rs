@@ -7,7 +7,7 @@ use cpui_icons::IconName;
 use crate::contracts::{
     AppSettings, ClearScope, CustomFontEntry, FilterKind, ItemDetail, ItemKind, ItemSummary,
     PanelStyle, StorageStats, SyncProvider, SyncRuntimeSnapshot, ThemeMode, TrayClickAction,
-    THUMB_MAX_PX,
+    MAX_WINDOW_OPACITY, MIN_WINDOW_OPACITY, THUMB_MAX_PX, WINDOW_OPACITY_STEP,
 };
 use crate::media::BoundedBitmapCache;
 use crate::platform;
@@ -21,6 +21,8 @@ use crate::update::{UpdateCheckState, CURRENT_VERSION};
 
 pub const MANAGER_WIDTH: f64 = 860.0;
 pub const MANAGER_HEIGHT: f64 = 580.0;
+pub const SIDEBAR_WIDTH: f64 = 188.0;
+pub const TOP_BAR_MIN_HEIGHT: f32 = 44.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordingShortcut {
@@ -38,6 +40,18 @@ pub enum ManagerTab {
     Sync,
 }
 
+impl ManagerTab {
+    pub fn title_zh(self) -> &'static str {
+        match self {
+            Self::History => "历史与置顶",
+            Self::Storage => "存储与清理",
+            Self::Settings => "设置",
+            Self::Privacy => "隐私与权限",
+            Self::Sync => "数据同步",
+        }
+    }
+}
+
 pub enum ManagerAction {
     None,
     QueryChanged,
@@ -52,6 +66,8 @@ pub enum ManagerAction {
     PurgeThumbs,
     OpenDataDir,
     UpdateSettings(Box<AppSettings>),
+    PreviewOpacity(u8),
+    ToggleSidebar,
     ImportFont(PathBuf),
     DeleteFont(String),
     RequestAccessibility,
@@ -93,6 +109,7 @@ pub struct ManagerState {
     pub pending_clear_scope: Option<ClearScope>,
     pub pending_eviction_preview: Option<usize>,
     pub recording_shortcut: Option<RecordingShortcut>,
+    pub opacity_dragging: bool,
     pub configured: bool,
     pub toast_message: Option<String>,
     pub sync_toast: Option<SyncNotice>,
@@ -130,6 +147,7 @@ impl ManagerState {
             pending_clear_scope: None,
             pending_eviction_preview: None,
             recording_shortcut: None,
+            opacity_dragging: false,
             configured: false,
             toast_message: None,
             sync_toast: None,
@@ -182,17 +200,25 @@ impl ManagerState {
         disk_warning: Option<&str>,
     ) -> ManagerAction {
         let is_glass = self.settings_draft.panel_style == PanelStyle::LiquidGlass;
+        let opacity = self.settings_draft.opacity_factor();
+        #[cfg(target_os = "windows")]
+        let is_translucent = self.settings_draft.uses_transparent_window();
         if !self.configured {
             if let Ok(handle) = ui.window_handle() {
                 platform::configure_manager_window(
                     handle.as_raw(),
                     is_glass,
+                    opacity,
                     self.settings_draft.theme_mode,
                 );
                 self.configured = true;
             }
         }
-        let p = palette_for_style(ui.theme().is_dark(), self.settings_draft.panel_style);
+        let p = palette_for_style(
+            ui.theme().is_dark(),
+            self.settings_draft.panel_style,
+            opacity,
+        );
         let composing = !ui.input().preedit.is_empty();
         #[allow(unused_mut)]
         let mut action = ManagerAction::None;
@@ -265,127 +291,298 @@ impl ManagerState {
             };
         }
 
-        ui.row().style(Style::row().fill().bg(p.s2)).children(|ui| {
-            // Left slim navigation rail (s1 tonal surface, zero borders)
+        let bar = ui.title_bar_insets();
+        let top_bar_h = bar.height.max(TOP_BAR_MIN_HEIGHT);
+        let top_bar_pad_b = if bar.height > 0.0 {
+            (top_bar_h - bar.height).max(0.0)
+        } else {
+            0.0
+        };
+        let collapsed = self.settings_draft.sidebar_collapsed;
+        let pause_label = if self.settings_draft.paused {
+            "恢复记录"
+        } else {
+            "暂停记录"
+        };
+        let pause_icon = if self.settings_draft.paused {
+            IconName::Play
+        } else {
+            IconName::Pause
+        };
+
+        ui.row().style(Style::row().fill()).children(|ui| {
+            // Left collapsible navigation rail (s1 tonal surface, zero borders)
+            if !collapsed {
+                ui.column()
+                    .style(Style::column().w(SIDEBAR_WIDTH).h_fill().bg(p.s1))
+                    .children(|ui| {
+                        // Single-layer integrated title bar aligned with macOS traffic lights
+                        ui.row()
+                            .style(
+                                Style::row()
+                                    .w_fill()
+                                    .h(top_bar_h)
+                                    .pb(top_bar_pad_b)
+                                    .items_center()
+                                    .gap(4.0)
+                                    .pl(bar.left.max(12.0))
+                                    .pr(4.0),
+                            )
+                            .drag_window()
+                            .children(|ui| {
+                                if ui
+                                    .button("收起侧边栏")
+                                    .icon(IconName::Sidebar)
+                                    .icon_only()
+                                    .ghost()
+                                    .small()
+                                    .tooltip("收起侧边栏")
+                                    .clicked()
+                                {
+                                    self.settings_draft.sidebar_collapsed = true;
+                                    action = ManagerAction::ToggleSidebar;
+                                }
+                                ui.icon(IconName::Clipboard).size(14.0).text_color(p.zhu);
+                                ui.text("Cliply").font_semibold().text_color(p.t1).truncate();
+                            });
+
+                        ui.column()
+                            .style(
+                                Style::column()
+                                    .w_fill()
+                                    .h_fill()
+                                    .px(14.0)
+                                    .pt(4.0)
+                                    .pb(14.0)
+                                    .gap(6.0),
+                            )
+                            .children(|ui| {
+                                let settings_badge = self.has_visible_update().then_some("新");
+                                nav_item(
+                                    ui,
+                                    p,
+                                    &mut self.tab,
+                                    ManagerTab::History,
+                                    IconName::Clock,
+                                    "历史与置顶",
+                                    "⌘1",
+                                    None,
+                                );
+                                nav_item(
+                                    ui,
+                                    p,
+                                    &mut self.tab,
+                                    ManagerTab::Storage,
+                                    IconName::HardDrive,
+                                    "存储与清理",
+                                    "⌘2",
+                                    None,
+                                );
+                                nav_item(
+                                    ui,
+                                    p,
+                                    &mut self.tab,
+                                    ManagerTab::Settings,
+                                    IconName::Settings,
+                                    "设置",
+                                    "⌘3",
+                                    settings_badge,
+                                );
+                                nav_item(
+                                    ui,
+                                    p,
+                                    &mut self.tab,
+                                    ManagerTab::Privacy,
+                                    IconName::ShieldCheck,
+                                    "隐私与权限",
+                                    "⌘4",
+                                    None,
+                                );
+                                nav_item(
+                                    ui,
+                                    p,
+                                    &mut self.tab,
+                                    ManagerTab::Sync,
+                                    IconName::Cloud,
+                                    "数据同步",
+                                    "⌘5",
+                                    None,
+                                );
+                                ui.spacer();
+
+                                if ui
+                                    .button(pause_label)
+                                    .icon(pause_icon)
+                                    .ghost()
+                                    .small()
+                                    .clicked()
+                                {
+                                    action = ManagerAction::TogglePause;
+                                }
+                            });
+                    });
+            }
+
+            // Main content region (unified top bar + active tab view)
             ui.column()
-                .style(Style::column().w(188.0).h_fill().p(14.0).gap(6.0).bg(p.s1))
+                .style(Style::column().w_fill().h_fill())
                 .children(|ui| {
-                    ui.row()
-                        .style(Style::row().items_center().gap(8.0).px(8.0).py(6.0))
-                        .children(|ui| {
-                            ui.icon(IconName::Clipboard).size(16.0).text_color(p.zhu);
-                            ui.text("Cliply").font_semibold().text_color(p.t1);
-                        });
-
-                    ui.spacer();
-                    let settings_badge = self.has_visible_update().then_some("新");
-                    nav_item(
-                        ui,
-                        p,
-                        &mut self.tab,
-                        ManagerTab::History,
-                        IconName::Clock,
-                        "历史与置顶",
-                        "⌘1",
-                        None,
-                    );
-                    nav_item(
-                        ui,
-                        p,
-                        &mut self.tab,
-                        ManagerTab::Storage,
-                        IconName::HardDrive,
-                        "存储与清理",
-                        "⌘2",
-                        None,
-                    );
-                    nav_item(
-                        ui,
-                        p,
-                        &mut self.tab,
-                        ManagerTab::Settings,
-                        IconName::Settings,
-                        "设置",
-                        "⌘3",
-                        settings_badge,
-                    );
-                    nav_item(
-                        ui,
-                        p,
-                        &mut self.tab,
-                        ManagerTab::Privacy,
-                        IconName::ShieldCheck,
-                        "隐私与权限",
-                        "⌘4",
-                        None,
-                    );
-                    nav_item(
-                        ui,
-                        p,
-                        &mut self.tab,
-                        ManagerTab::Sync,
-                        IconName::Cloud,
-                        "数据同步",
-                        "⌘5",
-                        None,
-                    );
-                    ui.spacer();
-
-                    // Compact pause indicator at bottom of rail
-                    let pause_label = if self.settings_draft.paused {
-                        "恢复记录"
+                    if self.tab == ManagerTab::History {
+                        // Match split s2 list / s3 detail tones seamlessly across the top bar.
+                        ui.row()
+                            .style(Style::row().w_fill().h(top_bar_h))
+                            .children(|ui| {
+                                ui.row()
+                                    .style(
+                                        Style::row()
+                                            .w(310.0)
+                                            .h_fill()
+                                            .pb(top_bar_pad_b)
+                                            .items_center()
+                                            .gap(6.0)
+                                            .pl(if collapsed { bar.left.max(14.0) } else { 14.0 })
+                                            .pr(10.0)
+                                            .bg(p.s2),
+                                    )
+                                    .drag_window()
+                                    .children(|ui| {
+                                        if collapsed {
+                                            if ui
+                                                .button("展开侧边栏")
+                                                .icon(IconName::SidebarCollapsed)
+                                                .icon_only()
+                                                .ghost()
+                                                .small()
+                                                .tooltip("展开侧边栏")
+                                                .clicked()
+                                            {
+                                                self.settings_draft.sidebar_collapsed = false;
+                                                action = ManagerAction::ToggleSidebar;
+                                            }
+                                            ui.icon(IconName::Clipboard)
+                                                .size(14.0)
+                                                .text_color(p.zhu);
+                                            ui.text("Cliply").font_semibold().text_color(p.t1);
+                                            ui.text("·").text_color(p.t3);
+                                        }
+                                        ui.text(self.tab.title_zh())
+                                            .font_medium()
+                                            .text_color(p.t1)
+                                            .truncate();
+                                    });
+                                ui.row()
+                                    .style(
+                                        Style::row()
+                                            .w_fill()
+                                            .h_fill()
+                                            .pb(top_bar_pad_b)
+                                            .items_center()
+                                            .justify_end()
+                                            .gap(4.0)
+                                            .pl(16.0)
+                                            .pr(bar.right.max(16.0))
+                                            .bg(p.s3),
+                                    )
+                                    .drag_window()
+                                    .children(|ui| {
+                                        if collapsed
+                                            && ui
+                                                .button(pause_label)
+                                                .icon(pause_icon)
+                                                .ghost()
+                                                .small()
+                                                .clicked()
+                                        {
+                                            action = ManagerAction::TogglePause;
+                                        }
+                                        #[cfg(target_os = "windows")]
+                                        if is_translucent {
+                                            render_win_caption_buttons(ui);
+                                        }
+                                    });
+                            });
                     } else {
-                        "暂停记录"
+                        ui.row()
+                            .style(
+                                Style::row()
+                                    .w_fill()
+                                    .h(top_bar_h)
+                                    .pb(top_bar_pad_b)
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(10.0)
+                                    .pl(if collapsed { bar.left.max(14.0) } else { 20.0 })
+                                    .pr(bar.right.max(16.0))
+                                    .bg(p.s3),
+                            )
+                            .drag_window()
+                            .children(|ui| {
+                                ui.row()
+                                    .style(Style::row().items_center().gap(6.0))
+                                    .children(|ui| {
+                                        if collapsed {
+                                            if ui
+                                                .button("展开侧边栏")
+                                                .icon(IconName::SidebarCollapsed)
+                                                .icon_only()
+                                                .ghost()
+                                                .small()
+                                                .tooltip("展开侧边栏")
+                                                .clicked()
+                                            {
+                                                self.settings_draft.sidebar_collapsed = false;
+                                                action = ManagerAction::ToggleSidebar;
+                                            }
+                                            ui.icon(IconName::Clipboard)
+                                                .size(14.0)
+                                                .text_color(p.zhu);
+                                            ui.text("Cliply").font_semibold().text_color(p.t1);
+                                            ui.text("·").text_color(p.t3);
+                                        }
+                                        ui.text(self.tab.title_zh())
+                                            .font_medium()
+                                            .text_color(p.t1);
+                                    });
+                                ui.row()
+                                    .style(Style::row().items_center().gap(4.0))
+                                    .children(|ui| {
+                                        if collapsed
+                                            && ui
+                                                .button(pause_label)
+                                                .icon(pause_icon)
+                                                .ghost()
+                                                .small()
+                                                .clicked()
+                                        {
+                                            action = ManagerAction::TogglePause;
+                                        }
+                                        #[cfg(target_os = "windows")]
+                                        if is_translucent {
+                                            render_win_caption_buttons(ui);
+                                        }
+                                    });
+                            });
+                    }
+
+                    let tab_action = match self.tab {
+                        ManagerTab::History => {
+                            let mut a = ManagerAction::None;
+                            ui.row().style(Style::row().fill()).children(|ui| {
+                                a = self.render_history_tab(ui, p, thumbs, disk_warning);
+                            });
+                            a
+                        }
+                        ManagerTab::Storage => self.render_storage_tab(ui, p),
+                        ManagerTab::Settings => self.render_settings_tab(ui, p),
+                        ManagerTab::Privacy => self.render_privacy_tab(ui, p, ax_trusted),
+                        ManagerTab::Sync => self.render_sync_tab(ui, p),
                     };
-                    let pause_icon = if self.settings_draft.paused {
-                        IconName::Play
-                    } else {
-                        IconName::Pause
-                    };
-                    if ui
-                        .button(pause_label)
-                        .icon(pause_icon)
-                        .ghost()
-                        .small()
-                        .clicked()
+                    if matches!(action, ManagerAction::None)
+                        && !matches!(tab_action, ManagerAction::None)
                     {
-                        action = ManagerAction::TogglePause;
+                        action = tab_action;
                     }
                 });
-
-            // Main content region
-            match self.tab {
-                ManagerTab::History => {
-                    let a = self.render_history_tab(ui, p, thumbs, disk_warning);
-                    if !matches!(a, ManagerAction::None) {
-                        action = a;
-                    }
-                }
-                ManagerTab::Storage => {
-                    let a = self.render_storage_tab(ui, p);
-                    if !matches!(a, ManagerAction::None) {
-                        action = a;
-                    }
-                }
-                ManagerTab::Settings => {
-                    let a = self.render_settings_tab(ui, p);
-                    if !matches!(a, ManagerAction::None) {
-                        action = a;
-                    }
-                }
-                ManagerTab::Privacy => {
-                    let a = self.render_privacy_tab(ui, p, ax_trusted);
-                    if !matches!(a, ManagerAction::None) {
-                        action = a;
-                    }
-                }
-                ManagerTab::Sync => {
-                    let a = self.render_sync_tab(ui, p);
-                    if !matches!(a, ManagerAction::None) {
-                        action = a;
-                    }
-                }
-            }
         });
 
         action
@@ -428,9 +625,24 @@ impl ManagerState {
             }
         }
 
+        let card_bg = group_card_bg(
+            p,
+            self.settings_draft.panel_style,
+            self.settings_draft.window_opacity,
+        );
+
         // Middle list column (s2)
         ui.column()
-            .style(Style::column().w(310.0).h_fill().p(12.0).gap(8.0).bg(p.s2))
+            .style(
+                Style::column()
+                    .w(310.0)
+                    .h_fill()
+                    .px(12.0)
+                    .pt(4.0)
+                    .pb(12.0)
+                    .gap(8.0)
+                    .bg(p.s2),
+            )
             .children(|ui| {
                 // Search row
                 ui.row()
@@ -575,9 +787,7 @@ impl ManagerState {
                                         .rounded(8.0)
                                         .bg(if active {
                                             p.zhu_wash
-                                        } else if self.settings_draft.panel_style
-                                            == PanelStyle::LiquidGlass
-                                        {
+                                        } else if self.settings_draft.uses_transparent_window() {
                                             Color::hex(0x000000).alpha(0.0)
                                         } else {
                                             p.s2
@@ -656,7 +866,7 @@ impl ManagerState {
 
                 // Content preview area
                 ui.column()
-                    .style(Style::column().fill().p(14.0).rounded(10.0).bg(p.s2))
+                    .style(Style::column().fill().p(14.0).rounded(10.0).bg(card_bg))
                     .children(|ui| match s.kind {
                         ItemKind::Image => {
                             if let (Some(w), Some(h)) = (s.width, s.height) {
@@ -816,22 +1026,26 @@ impl ManagerState {
         #[allow(unused_mut)]
         let mut action = ManagerAction::None;
         let mut dirty = false;
+        let card_bg = group_card_bg(
+            p,
+            self.settings_draft.panel_style,
+            self.settings_draft.window_opacity,
+        );
 
         ui.column()
-            .style(Style::column().fill().p(24.0).gap(18.0).bg(p.s3))
+            .style(Style::column().fill().px(24.0).pt(8.0).pb(24.0).gap(18.0).bg(p.s3))
             .children(|ui| {
-                ui.text("存储与清理").font_semibold().text_color(p.t1);
-
                 // Clean tonal stats row (no bordered cards)
                 ui.row()
                     .style(Style::row().w_fill().gap(12.0))
                     .children(|ui| {
-                        stat_tile(ui, p, "总记录", format!("{} 条", self.stats.total_items));
-                        stat_tile(ui, p, "置顶保护", format!("{} 条", self.stats.pinned_items));
-                        stat_tile(ui, p, "图片数量", format!("{} 张", self.stats.image_items));
+                        stat_tile(ui, p, card_bg, "总记录", format!("{} 条", self.stats.total_items));
+                        stat_tile(ui, p, card_bg, "置顶保护", format!("{} 条", self.stats.pinned_items));
+                        stat_tile(ui, p, card_bg, "图片数量", format!("{} 张", self.stats.image_items));
                         stat_tile(
                             ui,
                             p,
+                            card_bg,
                             "总磁盘占用",
                             format_bytes(self.stats.total_disk_bytes()),
                         );
@@ -844,7 +1058,7 @@ impl ManagerState {
                             .w_fill()
                             .p(14.0)
                             .gap(10.0)
-                            .bg(p.s2)
+                            .bg(card_bg)
                             .rounded(10.0),
                     )
                     .children(|ui| {
@@ -876,7 +1090,7 @@ impl ManagerState {
                             .w_fill()
                             .p(14.0)
                             .gap(10.0)
-                            .bg(p.s2)
+                            .bg(card_bg)
                             .rounded(10.0),
                     )
                     .children(|ui| {
@@ -1028,6 +1242,11 @@ impl ManagerState {
     fn render_settings_tab(&mut self, ui: &mut Ui<'_>, p: InkPalette) -> ManagerAction {
         let mut action = ManagerAction::None;
         let mut dirty = false;
+        let card_bg = group_card_bg(
+            p,
+            self.settings_draft.panel_style,
+            self.settings_draft.window_opacity,
+        );
 
         if let Some([path, ..]) = ui.file_dialog_result("upload_custom_font") {
             action = ManagerAction::ImportFont(path.clone());
@@ -1035,10 +1254,8 @@ impl ManagerState {
 
         ui.scroll()
             .fill()
-            .style(Style::column().fill().p(24.0).gap(16.0).bg(p.s3))
+            .style(Style::column().fill().px(24.0).pt(8.0).pb(24.0).gap(16.0).bg(p.s3))
             .children(|ui| {
-                ui.text("设置").font_semibold().text_color(p.t1);
-
                 // Appearance & font
                 ui.column()
                     .style(
@@ -1046,7 +1263,7 @@ impl ManagerState {
                             .w_fill()
                             .p(14.0)
                             .gap(10.0)
-                            .bg(p.s2)
+                            .bg(card_bg)
                             .rounded(10.0),
                     )
                     .children(|ui| {
@@ -1098,6 +1315,52 @@ impl ManagerState {
                                     self.settings_draft.theme_mode = mode;
                                     dirty = true;
                                 }
+                            });
+                        ui.row()
+                            .style(
+                                Style::row()
+                                    .w_fill()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(10.0),
+                            )
+                            .children(|ui| {
+                                ui.text("不透明度").text_color(p.t1);
+                                ui.row()
+                                    .style(Style::row().items_center().gap(10.0))
+                                    .children(|ui| {
+                                        let slider_resp = ui
+                                            .slider(
+                                                &mut self.settings_draft.window_opacity,
+                                                MIN_WINDOW_OPACITY..=MAX_WINDOW_OPACITY,
+                                            )
+                                            .step(WINDOW_OPACITY_STEP)
+                                            .w(160.0)
+                                            .response();
+                                        if slider_resp.changed() && slider_resp.pressed() {
+                                            self.opacity_dragging = true;
+                                            action = ManagerAction::PreviewOpacity(
+                                                self.settings_draft.window_opacity,
+                                            );
+                                        } else if (slider_resp.released() && self.opacity_dragging)
+                                            || (slider_resp.changed() && !slider_resp.pressed())
+                                        {
+                                            self.opacity_dragging = false;
+                                            dirty = true;
+                                        } else if slider_resp.released() {
+                                            self.opacity_dragging = false;
+                                        }
+                                        ui.row()
+                                            .style(Style::row().w(38.0).justify_end())
+                                            .children(|ui| {
+                                                ui.text(format!(
+                                                    "{}%",
+                                                    self.settings_draft.window_opacity
+                                                ))
+                                                .text_sm()
+                                                .text_color(p.t2);
+                                            });
+                                    });
                             });
                         ui.row()
                             .style(
@@ -1182,7 +1445,7 @@ impl ManagerState {
                             .w_fill()
                             .p(14.0)
                             .gap(10.0)
-                            .bg(p.s2)
+                            .bg(card_bg)
                             .rounded(10.0),
                     )
                     .children(|ui| {
@@ -1277,7 +1540,7 @@ impl ManagerState {
                             .w_fill()
                             .p(14.0)
                             .gap(10.0)
-                            .bg(p.s2)
+                            .bg(card_bg)
                             .rounded(10.0),
                     )
                     .children(|ui| {
@@ -1422,16 +1685,19 @@ impl ManagerState {
         #[allow(unused_mut)]
         let mut action = ManagerAction::None;
         let mut dirty = false;
+        let card_bg = group_card_bg(
+            p,
+            self.settings_draft.panel_style,
+            self.settings_draft.window_opacity,
+        );
 
         ui.scroll()
             .fill()
-            .style(Style::column().fill().p(24.0).gap(16.0).bg(p.s3))
+            .style(Style::column().fill().px(24.0).pt(8.0).pb(24.0).gap(16.0).bg(p.s3))
             .children(|ui| {
-                ui.text("隐私与权限").font_semibold().text_color(p.t1);
-
                 // Accessibility / auto-paste status
                 ui.column()
-                    .style(Style::column().w_fill().p(14.0).gap(8.0).bg(p.s2).rounded(10.0))
+                    .style(Style::column().w_fill().p(14.0).gap(8.0).bg(card_bg).rounded(10.0))
                     .children(|ui| {
                         #[cfg(target_os = "macos")]
                         ui.row()
@@ -1501,7 +1767,7 @@ impl ManagerState {
 
                 // Ignored apps
                 ui.column()
-                    .style(Style::column().w_fill().p(14.0).gap(8.0).bg(p.s2).rounded(10.0))
+                    .style(Style::column().w_fill().p(14.0).gap(8.0).bg(card_bg).rounded(10.0))
                     .children(|ui| {
                         ui.text("忽略应用").font_medium().text_color(p.t2);
                         ui.row()
@@ -1528,11 +1794,12 @@ impl ManagerState {
                                 .children(|ui| {
                                     ui.text(bid.as_str()).text_sm().text_color(p.t2);
                                     if ui
-                                        .button("")
+                                        .button("移除应用")
                                         .icon(IconName::Close)
                                         .icon_only()
                                         .ghost()
                                         .small()
+                                        .tooltip("移除")
                                         .clicked()
                                     {
                                         remove_idx = Some(idx);
@@ -1547,7 +1814,7 @@ impl ManagerState {
 
                 // Ignored UTIs
                 ui.column()
-                    .style(Style::column().w_fill().p(14.0).gap(8.0).bg(p.s2).rounded(10.0))
+                    .style(Style::column().w_fill().p(14.0).gap(8.0).bg(card_bg).rounded(10.0))
                     .children(|ui| {
                         ui.text("忽略剪贴板类型")
                             .font_medium()
@@ -1576,11 +1843,12 @@ impl ManagerState {
                                 .children(|ui| {
                                     ui.text(uti.as_str()).text_sm().text_color(p.t2);
                                     if ui
-                                        .button("")
+                                        .button("移除剪贴板类型")
                                         .icon(IconName::Close)
                                         .icon_only()
                                         .ghost()
                                         .small()
+                                        .tooltip("移除")
                                         .clicked()
                                     {
                                         remove_uti = Some(idx);
@@ -1606,6 +1874,11 @@ impl ManagerState {
     fn render_sync_tab(&mut self, ui: &mut Ui<'_>, p: InkPalette) -> ManagerAction {
         let mut action = ManagerAction::None;
         let mut dirty = false;
+        let card_bg = group_card_bg(
+            p,
+            self.settings_draft.panel_style,
+            self.settings_draft.window_opacity,
+        );
 
         let provider = self.settings_draft.sync.provider;
         let same_provider = self.sync_status.provider == provider;
@@ -1616,10 +1889,8 @@ impl ManagerState {
 
         ui.scroll()
             .fill()
-            .style(Style::column().fill().p(24.0).gap(16.0).bg(p.s3))
+            .style(Style::column().fill().px(24.0).pt(8.0).pb(24.0).gap(16.0).bg(p.s3))
             .children(|ui| {
-                ui.text("数据同步").font_semibold().text_color(p.t1);
-
                 // Card 1: Service selector & Account row
                 ui.column()
                     .style(
@@ -1627,7 +1898,7 @@ impl ManagerState {
                             .w_fill()
                             .p(14.0)
                             .gap(12.0)
-                            .bg(p.s2)
+                            .bg(card_bg)
                             .rounded(10.0),
                     )
                     .children(|ui| {
@@ -1834,7 +2105,7 @@ impl ManagerState {
                                 .w_fill()
                                 .p(14.0)
                                 .gap(10.0)
-                                .bg(p.s2)
+                                .bg(card_bg)
                                 .rounded(10.0),
                         )
                         .children(|ui| {
@@ -1880,7 +2151,7 @@ impl ManagerState {
                                 .w_fill()
                                 .p(14.0)
                                 .gap(10.0)
-                                .bg(p.s2)
+                                .bg(card_bg)
                                 .rounded(10.0),
                         )
                         .children(|ui| {
@@ -1988,7 +2259,7 @@ impl ManagerState {
                                     .p(12.0)
                                     .items_center()
                                     .justify_between()
-                                    .bg(p.s2)
+                                    .bg(card_bg)
                                     .rounded(10.0),
                             )
                             .children(|ui| {
@@ -2095,7 +2366,11 @@ fn nav_item(
                 .px(10.0)
                 .py(7.0)
                 .rounded(7.0)
-                .bg(if active { p.zhu_wash } else { p.s1 }),
+                .bg(if active {
+                    p.zhu_wash
+                } else {
+                    Color::hex(0x000000).alpha(0.0)
+                }),
         )
         .hover(move |s| s.bg(if active { p.zhu_wash } else { p.hover_wash }))
         .children_with_response(|ui| {
@@ -2181,7 +2456,58 @@ fn shortcut_recorder(
     reset
 }
 
-fn stat_tile(ui: &mut Ui<'_>, p: InkPalette, label: &str, value: String) {
+#[cfg(target_os = "windows")]
+fn render_win_caption_buttons(ui: &mut Ui<'_>) {
+    if ui
+        .button("最小化")
+        .icon(IconName::Minus)
+        .icon_only()
+        .ghost()
+        .small()
+        .tooltip("最小化")
+        .clicked()
+    {
+        ui.minimize_window();
+    }
+    let maximized = ui.window_maximized();
+    let (max_label, max_icon) = if maximized {
+        ("还原", IconName::WindowRestore)
+    } else {
+        ("最大化", IconName::WindowMaximize)
+    };
+    if ui
+        .button(max_label)
+        .icon(max_icon)
+        .icon_only()
+        .ghost()
+        .small()
+        .tooltip(max_label)
+        .clicked()
+    {
+        ui.set_window_maximized(!maximized);
+    }
+    if ui
+        .button("关闭窗口")
+        .icon(IconName::Close)
+        .icon_only()
+        .ghost()
+        .small()
+        .tooltip("关闭窗口")
+        .clicked()
+    {
+        ui.close_window();
+    }
+}
+
+fn group_card_bg(p: InkPalette, style: PanelStyle, opacity: u8) -> Color {
+    if style == PanelStyle::Inkstone && opacity < MAX_WINDOW_OPACITY {
+        p.hover_wash
+    } else {
+        p.s2
+    }
+}
+
+fn stat_tile(ui: &mut Ui<'_>, p: InkPalette, card_bg: Color, label: &str, value: String) {
     ui.column()
         .style(
             Style::column()
@@ -2189,7 +2515,7 @@ fn stat_tile(ui: &mut Ui<'_>, p: InkPalette, label: &str, value: String) {
                 .p(12.0)
                 .gap(4.0)
                 .rounded(10.0)
-                .bg(p.s2),
+                .bg(card_bg),
         )
         .children(|ui| {
             ui.text(label).text_sm().text_color(p.t3);

@@ -3,7 +3,8 @@ use cpui::{Bitmap, Color, Key, Shortcut, Style, Ui};
 use cpui_icons::IconName;
 
 use crate::contracts::{
-    FilterKind, ItemDetail, ItemKind, ItemSummary, PanelStyle, ThemeMode, THUMB_MAX_PX,
+    FilterKind, ItemDetail, ItemKind, ItemSummary, PanelStyle, ThemeMode, MAX_WINDOW_OPACITY,
+    MIN_WINDOW_OPACITY, THUMB_MAX_PX,
 };
 use crate::media::BoundedBitmapCache;
 use crate::platform;
@@ -78,6 +79,7 @@ pub struct PickerViewContext<'a> {
     pub ax_trusted: bool,
     pub panel_style: PanelStyle,
     pub theme_mode: ThemeMode,
+    pub window_opacity: u8,
     pub quota_warning: Option<&'a str>,
 }
 
@@ -171,12 +173,16 @@ impl PickerState {
             ax_trusted,
             panel_style,
             theme_mode,
+            window_opacity,
             quota_warning,
         } = ctx;
         let is_glass = panel_style == PanelStyle::LiquidGlass;
+        let opacity =
+            f32::from(window_opacity.clamp(MIN_WINDOW_OPACITY, MAX_WINDOW_OPACITY)) / 100.0;
+        let is_translucent = is_glass || window_opacity < MAX_WINDOW_OPACITY;
         if let Ok(handle) = ui.window_handle() {
             if !self.configured {
-                platform::configure_picker_window(handle.as_raw(), is_glass, theme_mode);
+                platform::configure_picker_window(handle.as_raw(), is_glass, opacity, theme_mode);
                 self.configured = true;
             }
             if let Some(origin) = platform::window_origin(handle.as_raw()) {
@@ -193,7 +199,7 @@ impl PickerState {
         }
 
         let is_dark = ui.theme().is_dark();
-        let p = palette_for_style(is_dark, panel_style);
+        let p = palette_for_style(is_dark, panel_style, opacity);
         let composing = !ui.input().preedit.is_empty();
         let mut action = PickerAction::None;
         let mut thumb_requests: Vec<i64> = Vec::new();
@@ -367,8 +373,12 @@ impl PickerState {
             .style(
                 Style::column()
                     .fill()
-                    .bg(p.s2)
-                    .rounded(if is_glass { 14.0 } else { 0.0 }),
+                    .bg(if is_translucent {
+                        Color::hex(0x000000).alpha(0.0)
+                    } else {
+                        p.s2
+                    })
+                    .rounded(if is_translucent { 14.0 } else { 0.0 }),
             )
             .children(|ui| {
                 // 1. Search band (s3 elevated tonal surface, draggable title area)
@@ -382,7 +392,7 @@ impl PickerState {
                             .px(12.0)
                             .py(10.0)
                             .bg(p.s3)
-                            .rounded_t(if is_glass { 14.0 } else { 0.0 }),
+                            .rounded_t(if is_translucent { 14.0 } else { 0.0 }),
                     )
                     .drag_window()
                     .children(|ui| {
@@ -424,20 +434,9 @@ impl PickerState {
                         resp.focused()
                     });
 
-                // 2. Filter strip (s2 base tone, pure background separation; transparent on glass to avoid double-alpha seam)
+                // 2. Filter strip (s2 base tone; outer container is transparent when translucent so no double-alpha seam)
                 ui.column()
-                    .style(
-                        Style::column()
-                            .w_fill()
-                            .px(10.0)
-                            .py(6.0)
-                            .gap(6.0)
-                            .bg(if is_glass {
-                                Color::hex(0x000000).alpha(0.0)
-                            } else {
-                                p.s2
-                            }),
-                    )
+                    .style(Style::column().w_fill().px(10.0).py(6.0).gap(6.0).bg(p.s2))
                     .children(|ui| {
                         if filter_bar(ui, &mut self.filter) {
                             self.selected_index = 0;
@@ -506,7 +505,11 @@ impl PickerState {
                     } else {
                         "换个关键词或切换分类试试"
                     };
-                    empty_state(ui, p, IconName::Clipboard, "暂无剪贴板记录", hint);
+                    ui.column()
+                        .style(Style::column().fill().bg(p.s2))
+                        .children(|ui| {
+                            empty_state(ui, p, IconName::Clipboard, "暂无剪贴板记录", hint);
+                        });
                     None
                 } else {
                     let selected_index = self.selected_index;
@@ -515,7 +518,7 @@ impl PickerState {
                     let resp = ui
                         .list(count)
                         .row_height(52.0)
-                        .fill()
+                        .style(Style::column().fill().bg(p.s2))
                         .row_key(|row| self.items.get(row).map_or(row as i64, |i| i.id))
                         .show(|ui, row| {
                             let Some(item) = self.items.get(row) else {
@@ -545,7 +548,7 @@ impl PickerState {
                                 item,
                                 row,
                                 is_selected,
-                                is_glass,
+                                is_translucent,
                                 thumb_bmp.as_ref(),
                             );
                             if row_action {
@@ -654,7 +657,7 @@ impl PickerState {
                             .py(5.0)
                             .gap(6.0)
                             .bg(p.s1)
-                            .rounded_b(if is_glass { 14.0 } else { 0.0 }),
+                            .rounded_b(if is_translucent { 14.0 } else { 0.0 }),
                     )
                     .drag_window()
                     .children(|ui| {

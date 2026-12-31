@@ -1,9 +1,14 @@
-use cliply::contracts::{FilterKind, ItemKind, ItemSummary, PanelStyle, ThemeMode};
+use cliply::contracts::{
+    AppSettings, FilterKind, ItemKind, ItemSummary, PanelStyle, StorageStats, SyncRuntimeSnapshot,
+    ThemeMode, DEFAULT_WINDOW_OPACITY,
+};
 use cliply::media::BoundedBitmapCache;
+use cliply::ui::manager::{ManagerAction, ManagerState, ManagerTab, MANAGER_HEIGHT, MANAGER_WIDTH};
 use cliply::ui::picker::{
     PickerAction, PickerState, PickerViewContext, PICKER_HEIGHT, PICKER_WIDTH,
 };
-use cpui::{App, Context, Key, Offscreen, Shortcut, Theme, Ui};
+use cliply::update::UpdateCheckState;
+use cpui::{App, Context, Key, Offscreen, Shortcut, Theme, TitleBarInsets, Ui};
 
 fn sample_item(id: i64, kind: ItemKind, title: &str) -> ItemSummary {
     ItemSummary {
@@ -30,6 +35,8 @@ struct PickerHarness {
     picker: PickerState,
     thumbs: BoundedBitmapCache,
     show_image_preview: bool,
+    panel_style: PanelStyle,
+    window_opacity: u8,
     actions: Vec<PickerAction>,
 }
 
@@ -45,8 +52,9 @@ impl App for PickerHarness {
                 prefer_plain: false,
                 show_image_preview: self.show_image_preview,
                 ax_trusted: true,
-                panel_style: PanelStyle::Inkstone,
+                panel_style: self.panel_style,
                 theme_mode: ThemeMode::System,
+                window_opacity: self.window_opacity,
                 quota_warning: None,
             },
         );
@@ -74,6 +82,8 @@ fn picker_arrows_enter_filter_and_space_work_while_search_input_autofocused() {
         picker,
         thumbs: BoundedBitmapCache::default(),
         show_image_preview: true,
+        panel_style: PanelStyle::Inkstone,
+        window_opacity: DEFAULT_WINDOW_OPACITY,
         actions: Vec::new(),
     };
 
@@ -213,6 +223,8 @@ fn picker_respects_disabled_image_preview() {
         picker,
         thumbs: BoundedBitmapCache::default(),
         show_image_preview: false,
+        panel_style: PanelStyle::Inkstone,
+        window_opacity: DEFAULT_WINDOW_OPACITY,
         actions: Vec::new(),
     };
 
@@ -253,4 +265,157 @@ fn picker_respects_disabled_image_preview() {
         .actions
         .iter()
         .any(|a| matches!(a, PickerAction::RequestPreview { id: 30 })));
+}
+
+struct ManagerHarness {
+    manager: ManagerState,
+    thumbs: BoundedBitmapCache,
+    actions: Vec<ManagerAction>,
+}
+
+impl App for ManagerHarness {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        let act = self.manager.ui(ui, &mut self.thumbs, true, None);
+        if !matches!(act, ManagerAction::None) {
+            self.actions.push(act);
+        }
+    }
+}
+
+#[test]
+fn manager_sidebar_toggle_survives_thumb_requests_and_opacity_slider_commits() {
+    let mut target = Offscreen::new(MANAGER_WIDTH as f32, MANAGER_HEIGHT as f32, 1.0).unwrap();
+    let mut ctx = Context::new(Theme::light());
+    ctx.set_title_bar_insets(TitleBarInsets::new(78.0, 0.0, 28.0));
+
+    let settings = AppSettings {
+        panel_style: PanelStyle::Inkstone,
+        window_opacity: 75,
+        sidebar_collapsed: false,
+        ..Default::default()
+    };
+    let mut manager = ManagerState::new(
+        settings,
+        StorageStats::default(),
+        Vec::new(),
+        SyncRuntimeSnapshot::default(),
+        UpdateCheckState::Idle,
+    );
+    // Include an uncached image row so History emits `RequestThumbs` on normal frames.
+    manager.apply_page(
+        vec![
+            sample_item(10, ItemKind::Image, "待解码截图"),
+            sample_item(11, ItemKind::Text, "第一条剪贴板文本"),
+        ],
+        2,
+        1,
+    );
+
+    let mut app = ManagerHarness {
+        manager,
+        thumbs: BoundedBitmapCache::default(),
+        actions: Vec::new(),
+    };
+    ctx.frame(&mut target, &mut app);
+    assert!(
+        app.actions
+            .iter()
+            .any(|a| matches!(a, ManagerAction::RequestThumbs(ids) if ids.contains(&10))),
+        "Uncached image row in History should emit RequestThumbs on idle frame"
+    );
+
+    // Click the collapse sidebar button in the integrated title bar (x in [78, 104], y in [1, 27]).
+    // ToggleSidebar must NOT be overwritten by History's RequestThumbs in the same frame.
+    app.actions.clear();
+    ctx.input.pointer = Some((91.0, 14.0));
+    ctx.input.pressed = true;
+    ctx.frame(&mut target, &mut app);
+    ctx.input.released = true;
+    ctx.frame(&mut target, &mut app);
+    assert!(app.manager.settings_draft.sidebar_collapsed);
+    assert!(
+        app.actions
+            .iter()
+            .any(|a| matches!(a, ManagerAction::ToggleSidebar)),
+        "Clicking collapse button must emit ToggleSidebar even when RequestThumbs is pending"
+    );
+
+    // Switch through all tabs while collapsed.
+    for tab in [
+        ManagerTab::History,
+        ManagerTab::Storage,
+        ManagerTab::Settings,
+        ManagerTab::Privacy,
+        ManagerTab::Sync,
+    ] {
+        app.manager.tab = tab;
+        ctx.frame(&mut target, &mut app);
+    }
+
+    // Click the expand sidebar button at the same aligned slot and verify round-trip.
+    app.manager.tab = ManagerTab::History;
+    ctx.frame(&mut target, &mut app);
+    app.actions.clear();
+    ctx.input.pointer = Some((91.0, 14.0));
+    ctx.input.pressed = true;
+    ctx.frame(&mut target, &mut app);
+    ctx.input.released = true;
+    ctx.frame(&mut target, &mut app);
+    assert!(!app.manager.settings_draft.sidebar_collapsed);
+    assert!(app
+        .actions
+        .iter()
+        .any(|a| matches!(a, ManagerAction::ToggleSidebar)));
+
+    // Tab into the opacity slider in Settings and nudge it with Left arrow: must step by 5 and commit UpdateSettings.
+    app.manager.settings_draft.sidebar_collapsed = true;
+    app.manager.tab = ManagerTab::Settings;
+    ctx.input.pointer = None;
+    ctx.frame(&mut target, &mut app);
+    let mut committed_opacity = None;
+    for _ in 0..16 {
+        app.actions.clear();
+        ctx.input.push_key(Key::Tab);
+        ctx.frame(&mut target, &mut app);
+        app.actions.clear();
+        ctx.input.push_key(Key::Left);
+        ctx.frame(&mut target, &mut app);
+        if app.manager.settings_draft.window_opacity < 75 {
+            committed_opacity = app.actions.iter().find_map(|a| match a {
+                ManagerAction::UpdateSettings(s) => Some(s.window_opacity),
+                _ => None,
+            });
+            break;
+        }
+    }
+    assert_eq!(
+        committed_opacity,
+        Some(70),
+        "Keyboard adjustment on opacity slider must decrement by step 5 and emit UpdateSettings"
+    );
+
+    // Exercise LiquidGlass and Inkstone translucent rendering across manager and picker.
+    app.manager.settings_draft.panel_style = PanelStyle::LiquidGlass;
+    app.manager.settings_draft.window_opacity = 55;
+    app.manager.settings_draft.sidebar_collapsed = false;
+    ctx.frame(&mut target, &mut app);
+
+    let mut picker_target = Offscreen::new(PICKER_WIDTH as f32, PICKER_HEIGHT as f32, 1.0).unwrap();
+    let mut picker_ctx = Context::new(Theme::dark());
+    let mut picker_app = PickerHarness {
+        picker: PickerState::new(),
+        thumbs: BoundedBitmapCache::default(),
+        show_image_preview: true,
+        panel_style: PanelStyle::LiquidGlass,
+        window_opacity: 55,
+        actions: Vec::new(),
+    };
+    picker_app
+        .picker
+        .apply_page(vec![sample_item(2, ItemKind::Text, "半透明快选验证")], 1, 1);
+    picker_ctx.frame(&mut picker_target, &mut picker_app);
+
+    picker_app.panel_style = PanelStyle::Inkstone;
+    picker_app.window_opacity = 70;
+    picker_ctx.frame(&mut picker_target, &mut picker_app);
 }
