@@ -1037,6 +1037,10 @@ fn prepare_platform_payload(
 
 /// Applies the prepared update and spawns the replacement process.
 /// Call this only right before exiting the current Cliply process (after dropping the single-instance lock).
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows")),
+    allow(unused_mut)
+)]
 pub fn apply_prepared_update_and_relaunch(mut prepared: PreparedUpdate) -> Result<(), String> {
     match &prepared.payload {
         #[cfg(target_os = "macos")]
