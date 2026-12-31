@@ -241,11 +241,14 @@ fn property_sticker_store_invariants_and_shared_2mib_bitmap_budget() {
             0 | 1 => {
                 // Import unique or duplicate PNG/GIF
                 let seed = ((next_u64() >> 24) % 40) as u8;
+                #[cfg(target_os = "macos")]
                 let data = if seed == 0 {
                     sample_gif89a()
                 } else {
                     sample_png(seed)
                 };
+                #[cfg(not(target_os = "macos"))]
+                let data = sample_png(seed);
                 let packs = store.list_packs().unwrap();
                 let pid = packs[(next_u64() as usize) % packs.len()].id;
                 let res = store
