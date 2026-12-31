@@ -1,4 +1,3 @@
-use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use cpui::raw_window_handle::HasWindowHandle;
@@ -13,7 +12,8 @@ use crate::contracts::{
 use crate::media::{decode_png_to_bitmap_bounded, BoundedBitmapCache};
 use crate::platform;
 use crate::storage::stickers::{
-    StickerFormat, StickerPack, StickerPackFilter, StickerPage, StickerStore,
+    sticker_thumb_cache_key, StickerFormat, StickerPack, StickerPackFilter, StickerPage,
+    StickerStore,
 };
 use crate::sync::engine::{SyncNotice, SyncNoticeTone};
 use crate::ui::shared::{
@@ -137,7 +137,7 @@ pub struct ManagerState {
     pub sticker_label_draft: String,
     pub new_pack_name: String,
     pub rename_pack_draft: String,
-    pub sticker_thumbs: HashMap<i64, Bitmap>,
+    pub sticker_total_count: usize,
     pub sticker_loaded: bool,
 }
 
@@ -187,14 +187,19 @@ impl ManagerState {
             sticker_label_draft: String::new(),
             new_pack_name: String::new(),
             rename_pack_draft: String::new(),
-            sticker_thumbs: HashMap::new(),
+            sticker_total_count: 0,
             sticker_loaded: false,
         }
     }
 
-    pub fn reload_stickers(&mut self, stickers: &StickerStore) {
+    pub fn reload_stickers(
+        &mut self,
+        stickers: &StickerStore,
+        thumbs: &mut BoundedBitmapCache,
+    ) {
         self.sticker_loaded = true;
         self.sticker_packs = stickers.list_packs().unwrap_or_default();
+        self.sticker_total_count = self.sticker_packs.iter().map(|p| p.count).sum();
         if let StickerPackFilter::Pack(pid) = self.sticker_filter {
             if let Some(pack) = self.sticker_packs.iter().find(|p| p.id == pid) {
                 self.rename_pack_draft = pack.name.clone();
@@ -212,17 +217,15 @@ impl ManagerState {
         ) {
             self.sticker_page_idx = page.page;
             self.sticker_page = page;
-            let keep: HashSet<i64> = self.sticker_page.items.iter().map(|i| i.id).collect();
-            self.sticker_thumbs.retain(|id, _| keep.contains(id));
+            let gen = thumbs.generation();
             for item in &self.sticker_page.items {
-                if let std::collections::hash_map::Entry::Vacant(e) =
-                    self.sticker_thumbs.entry(item.id)
-                {
+                let key = sticker_thumb_cache_key(item.id);
+                if thumbs.get(key).is_none() {
                     if let Ok(bmp) = stickers
                         .read_thumb_bytes(&item.thumb_rel)
                         .and_then(|b| decode_png_to_bitmap_bounded(&b))
                     {
-                        e.insert(bmp);
+                        thumbs.insert_if_current(gen, key, bmp);
                     }
                 }
             }
@@ -287,7 +290,7 @@ impl ManagerState {
         &mut self,
         ui: &mut Ui<'_>,
         thumbs: &mut BoundedBitmapCache,
-        stickers: &StickerStore,
+        stickers: Option<&StickerStore>,
         ax_trusted: bool,
         disk_warning: Option<&str>,
     ) -> ManagerAction {
@@ -348,9 +351,11 @@ impl ManagerState {
                                 &self.settings_draft.quick_save_sticker_shortcut,
                             ),
                         ];
-                        let conflict = others
-                            .iter()
-                            .any(|(k, v)| *k != target && v.eq_ignore_ascii_case(&text));
+                        let conflict = others.iter().any(|(k, v)| {
+                            *k != target
+                                && !v.trim().is_empty()
+                                && v.eq_ignore_ascii_case(&text)
+                        });
                         if conflict {
                             self.toast_message =
                                 Some("该快捷键与其他功能冲突，请换一个".to_string());
@@ -382,14 +387,30 @@ impl ManagerState {
             } else if ui.shortcut_pressed(Shortcut::command('1')) {
                 self.tab = ManagerTab::History;
             } else if ui.shortcut_pressed(Shortcut::command('2')) {
-                self.tab = ManagerTab::Stickers;
+                self.tab = if cfg!(target_os = "macos") {
+                    ManagerTab::Stickers
+                } else {
+                    ManagerTab::Storage
+                };
             } else if ui.shortcut_pressed(Shortcut::command('3')) {
-                self.tab = ManagerTab::Storage;
+                self.tab = if cfg!(target_os = "macos") {
+                    ManagerTab::Storage
+                } else {
+                    ManagerTab::Settings
+                };
             } else if ui.shortcut_pressed(Shortcut::command('4')) {
-                self.tab = ManagerTab::Settings;
+                self.tab = if cfg!(target_os = "macos") {
+                    ManagerTab::Settings
+                } else {
+                    ManagerTab::Privacy
+                };
             } else if ui.shortcut_pressed(Shortcut::command('5')) {
-                self.tab = ManagerTab::Privacy;
-            } else if ui.shortcut_pressed(Shortcut::command('6')) {
+                self.tab = if cfg!(target_os = "macos") {
+                    ManagerTab::Privacy
+                } else {
+                    ManagerTab::Sync
+                };
+            } else if cfg!(target_os = "macos") && ui.shortcut_pressed(Shortcut::command('6')) {
                 self.tab = ManagerTab::Sync;
             } else if ui.key_pressed(Key::Escape) {
                 self.pending_clear_scope = None;
@@ -442,9 +463,9 @@ impl ManagerState {
                                     .h(top_bar_h)
                                     .pb(top_bar_pad_b)
                                     .items_center()
-                                    .gap(4.0)
-                                    .pl(bar.left.max(12.0))
-                                    .pr(4.0),
+                                    .justify_between()
+                                    .pl(bar.left.max(14.0))
+                                    .pr(14.0),
                             )
                             .drag_window()
                             .children(|ui| {
@@ -460,8 +481,7 @@ impl ManagerState {
                                     self.settings_draft.sidebar_collapsed = true;
                                     action = ManagerAction::ToggleSidebar;
                                 }
-                                ui.icon(IconName::Clipboard).size(14.0).text_color(p.zhu);
-                                ui.text("Cliply").font_semibold().text_color(p.t1).truncate();
+                                ui.icon(IconName::Clipboard).size(15.0).text_color(p.zhu);
                             });
 
                         ui.column()
@@ -486,6 +506,7 @@ impl ManagerState {
                                     "⌘1",
                                     None,
                                 );
+                                #[cfg(target_os = "macos")]
                                 nav_item(
                                     ui,
                                     p,
@@ -503,7 +524,11 @@ impl ManagerState {
                                     ManagerTab::Storage,
                                     IconName::HardDrive,
                                     "存储与清理",
-                                    "⌘3",
+                                    if cfg!(target_os = "macos") {
+                                        "⌘3"
+                                    } else {
+                                        "⌘2"
+                                    },
                                     None,
                                 );
                                 nav_item(
@@ -513,7 +538,11 @@ impl ManagerState {
                                     ManagerTab::Settings,
                                     IconName::Settings,
                                     "设置",
-                                    "⌘4",
+                                    if cfg!(target_os = "macos") {
+                                        "⌘4"
+                                    } else {
+                                        "⌘3"
+                                    },
                                     settings_badge,
                                 );
                                 nav_item(
@@ -523,7 +552,11 @@ impl ManagerState {
                                     ManagerTab::Privacy,
                                     IconName::ShieldCheck,
                                     "隐私与权限",
-                                    "⌘5",
+                                    if cfg!(target_os = "macos") {
+                                        "⌘5"
+                                    } else {
+                                        "⌘4"
+                                    },
                                     None,
                                 );
                                 nav_item(
@@ -533,7 +566,11 @@ impl ManagerState {
                                     ManagerTab::Sync,
                                     IconName::Cloud,
                                     "数据同步",
-                                    "⌘6",
+                                    if cfg!(target_os = "macos") {
+                                        "⌘6"
+                                    } else {
+                                        "⌘5"
+                                    },
                                     None,
                                 );
                                 ui.spacer();
@@ -567,7 +604,7 @@ impl ManagerState {
                                             .h_fill()
                                             .pb(top_bar_pad_b)
                                             .items_center()
-                                            .gap(6.0)
+                                            .gap(8.0)
                                             .pl(if collapsed { bar.left.max(14.0) } else { 14.0 })
                                             .pr(10.0)
                                             .bg(p.s2),
@@ -588,10 +625,8 @@ impl ManagerState {
                                                 action = ManagerAction::ToggleSidebar;
                                             }
                                             ui.icon(IconName::Clipboard)
-                                                .size(14.0)
+                                                .size(15.0)
                                                 .text_color(p.zhu);
-                                            ui.text("Cliply").font_semibold().text_color(p.t1);
-                                            ui.text("·").text_color(p.t3);
                                         }
                                         ui.text(self.tab.title_zh())
                                             .font_medium()
@@ -646,7 +681,7 @@ impl ManagerState {
                             .drag_window()
                             .children(|ui| {
                                 ui.row()
-                                    .style(Style::row().items_center().gap(6.0))
+                                    .style(Style::row().items_center().gap(8.0))
                                     .children(|ui| {
                                         if collapsed {
                                             if ui
@@ -662,10 +697,8 @@ impl ManagerState {
                                                 action = ManagerAction::ToggleSidebar;
                                             }
                                             ui.icon(IconName::Clipboard)
-                                                .size(14.0)
+                                                .size(15.0)
                                                 .text_color(p.zhu);
-                                            ui.text("Cliply").font_semibold().text_color(p.t1);
-                                            ui.text("·").text_color(p.t3);
                                         }
                                         ui.text(self.tab.title_zh())
                                             .font_medium()
@@ -700,7 +733,24 @@ impl ManagerState {
                             });
                             a
                         }
-                        ManagerTab::Stickers => self.render_stickers_tab(ui, p, stickers),
+                        ManagerTab::Stickers => {
+                            if let Some(store) = stickers {
+                                self.render_stickers_tab(ui, p, thumbs, store)
+                            } else {
+                                ui.column()
+                                    .style(Style::column().fill().bg(p.s3))
+                                    .children(|ui| {
+                                        empty_state(
+                                            ui,
+                                            p,
+                                            IconName::Smile,
+                                            "本地表情包不可用",
+                                            "无法初始化表情包目录或当前平台不支持表情包",
+                                        );
+                                    });
+                                ManagerAction::None
+                            }
+                        }
                         ManagerTab::Storage => self.render_storage_tab(ui, p),
                         ManagerTab::Settings => self.render_settings_tab(ui, p),
                         ManagerTab::Privacy => self.render_privacy_tab(ui, p, ax_trusted),
@@ -1100,6 +1150,7 @@ impl ManagerState {
                         if ui.button(pin_text).icon(pin_icon).ghost().small().clicked() {
                             action = ManagerAction::TogglePin { id: s.id };
                         }
+                        #[cfg(target_os = "macos")]
                         if s.kind == ItemKind::Image
                             && ui
                                 .button("存为表情")
@@ -1166,10 +1217,11 @@ impl ManagerState {
         &mut self,
         ui: &mut Ui<'_>,
         p: InkPalette,
+        thumbs: &mut BoundedBitmapCache,
         stickers: &StickerStore,
     ) -> ManagerAction {
         if !self.sticker_loaded {
-            self.reload_stickers(stickers);
+            self.reload_stickers(stickers, thumbs);
         }
 
         let mut action = ManagerAction::None;
@@ -1249,7 +1301,7 @@ impl ManagerState {
                         ui.row().style(Style::row().items_center().gap(8.0)).children(|ui| {
                             ui.icon(IconName::Smile).size(16.0).text_color(p.zhu);
                             ui.text("本地表情包").font_semibold().text_color(p.t1);
-                            ui.text(format!("（共 {} 张 · 仅存本机）", stickers.total_count()))
+                            ui.text(format!("（共 {} 张 · 仅存本机）", self.sticker_total_count))
                                 .text_sm()
                                 .text_color(p.t3);
                         });
@@ -1397,7 +1449,7 @@ impl ManagerState {
                                         p,
                                         IconName::Smile,
                                         "还没有表情包",
-                                        "点右上角「导入图片/GIF…」、网页右键收藏、或按 ⌘⇧S 秒收剪贴板图片",
+                                        "点右上角「导入图片/GIF…」、网页右键收藏、或从剪贴板收图",
                                     );
                                 } else {
                                     for row_idx in 0..3usize {
@@ -1421,8 +1473,8 @@ impl ManagerState {
                                                     } else {
                                                         p.hover_wash
                                                     };
-                                                    let bmp =
-                                                        self.sticker_thumbs.get(&item.id).cloned();
+                                                    let bmp = thumbs
+                                                        .get(sticker_thumb_cache_key(item.id));
                                                     let (_, resp) = ui
                                                         .column()
                                                         .style(
@@ -1517,7 +1569,9 @@ impl ManagerState {
                             )
                             .children(|ui| {
                                 if let Some(sel) = selected_item {
-                                    if let Some(bmp) = self.sticker_thumbs.get(&sel.id).cloned() {
+                                    if let Some(bmp) =
+                                        thumbs.get(sticker_thumb_cache_key(sel.id))
+                                    {
                                         ui.row()
                                             .style(Style::row().w_fill().justify_center())
                                             .children(|ui| {
@@ -1639,6 +1693,7 @@ impl ManagerState {
         if let Some(sid) = delete_sticker_req {
             match stickers.delete_sticker(sid) {
                 Ok(true) => {
+                    thumbs.remove_item(-sid);
                     self.sticker_selected_id = None;
                     self.toast_message = Some("已删除该表情".to_string());
                     need_reload = true;
@@ -1661,7 +1716,7 @@ impl ManagerState {
             need_reload = true;
         }
         if need_reload {
-            self.reload_stickers(stickers);
+            self.reload_stickers(stickers, thumbs);
         }
 
         action
@@ -2137,6 +2192,7 @@ impl ManagerState {
                                     dirty = true;
                                 }
                             });
+                        #[cfg(target_os = "macos")]
                         ui.row()
                             .style(
                                 Style::row()
@@ -2158,6 +2214,7 @@ impl ManagerState {
                                     dirty = true;
                                 }
                             });
+                        #[cfg(target_os = "macos")]
                         ui.row()
                             .style(
                                 Style::row()
@@ -2174,7 +2231,7 @@ impl ManagerState {
                                     &mut self.recording_shortcut,
                                     RecordingShortcut::QuickSaveSticker,
                                     &mut self.settings_draft.quick_save_sticker_shortcut,
-                                    "mod-shift-s",
+                                    "",
                                 ) {
                                     dirty = true;
                                 }
@@ -3089,13 +3146,22 @@ fn shortcut_recorder(
 ) -> bool {
     let is_recording = *recording == Some(target);
     let mut reset = false;
-    let display = Shortcut::parse(value)
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| value.clone());
+    let display = if value.trim().is_empty() {
+        "未设置".to_string()
+    } else {
+        Shortcut::parse(value)
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| value.clone())
+    };
     let btn_label = if is_recording {
         "按下组合键… (Esc 取消)".to_string()
     } else {
         display
+    };
+    let reset_tooltip = if default_value.is_empty() {
+        "清除快捷键"
+    } else {
+        "恢复默认快捷键"
     };
     ui.row()
         .style(Style::row().items_center().gap(4.0))
@@ -3120,7 +3186,13 @@ fn shortcut_recorder(
                 .children_with_response(|ui| {
                     ui.text(btn_label.as_str())
                         .text_sm()
-                        .text_color(if is_recording { p.zhu } else { p.t1 });
+                        .text_color(if is_recording {
+                            p.zhu
+                        } else if value.trim().is_empty() {
+                            p.t3
+                        } else {
+                            p.t1
+                        });
                 });
             if resp.clicked() {
                 *recording = if is_recording { None } else { Some(target) };
@@ -3132,7 +3204,7 @@ fn shortcut_recorder(
                     .icon_only()
                     .ghost()
                     .small()
-                    .tooltip("恢复默认快捷键")
+                    .tooltip(reset_tooltip)
                     .clicked()
             {
                 *value = default_value.to_string();

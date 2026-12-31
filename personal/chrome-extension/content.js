@@ -9,6 +9,22 @@
     HOST.endsWith(".x.com") ||
     HOST === "twitter.com" ||
     HOST.endsWith(".twitter.com");
+  const OVERLAY_HOSTS = [
+    "x.com",
+    "twitter.com",
+    "reddit.com",
+    "discord.com",
+    "tenor.com",
+    "giphy.com",
+    "weibo.com",
+    "xiaohongshu.com",
+    "web.telegram.org",
+    "bsky.app",
+    "threads.net",
+    "threads.com",
+    "instagram.com",
+  ];
+  const IS_OVERLAY_SITE = OVERLAY_HOSTS.some((h) => HOST === h || HOST.endsWith("." + h));
 
   function showToast(text, isError = false) {
     try {
@@ -161,25 +177,28 @@
       }
     }
 
-    // 4. Hit-test visible <img> elements covering (x, y) (immune to deep React wrapper nesting).
-    const allImgs = document.querySelectorAll("img");
-    let bestImg = null;
-    let bestArea = Infinity;
-    for (const img of allImgs) {
-      const rect = img.getBoundingClientRect();
-      if (pointInRect(rect, x, y)) {
-        const url = extractImageUrl(img);
-        if (url) {
-          const area = rect.width * rect.height;
-          if (area < bestArea) {
-            bestArea = area;
-            bestImg = url;
+    // 4. Deep fallback scan for overlay-wrapped <img> elements only on sites known to place
+    // transparent hit layers over media (avoids O(N) layout thrashing on arbitrary huge pages).
+    if (IS_OVERLAY_SITE) {
+      const allImgs = document.querySelectorAll("img");
+      let bestImg = null;
+      let bestArea = Infinity;
+      for (const img of allImgs) {
+        const rect = img.getBoundingClientRect();
+        if (pointInRect(rect, x, y)) {
+          const url = extractImageUrl(img);
+          if (url) {
+            const area = rect.width * rect.height;
+            if (area < bestArea) {
+              bestArea = area;
+              bestImg = url;
+            }
           }
         }
       }
-    }
-    if (bestImg) {
-      return { url: bestImg, kind: "image" };
+      if (bestImg) {
+        return { url: bestImg, kind: "image" };
+      }
     }
 
     // 5. CSS background-image fallback.

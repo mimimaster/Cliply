@@ -2,9 +2,11 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use cliply::media::encode_rgba_png;
+use cliply::contracts::{IMAGE_MEMORY_CACHE_BUDGET_BYTES, THUMB_MAX_PX};
+use cliply::media::{decode_png_to_bitmap_bounded, encode_rgba_png, BoundedBitmapCache};
 use cliply::storage::stickers::{
-    StickerFormat, StickerImportResult, StickerPackFilter, StickerStore,
+    read_bounded_sticker_file, sticker_thumb_cache_key, StickerFormat, StickerImportResult,
+    StickerPackFilter, StickerStore, MAX_STICKER_BYTES,
 };
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
@@ -139,4 +141,169 @@ fn stickers_support_png_and_lossless_gif_dedup_packs_pagination_and_frequent() {
     // Delete removes DB row & files
     assert!(store.delete_sticker(gif_item.id).unwrap());
     assert!(!store.blob_path(&gif_item.blob_rel).exists());
+}
+
+#[test]
+fn read_bounded_sticker_file_rejects_oversized_sparse_file_before_allocating() {
+    let tmp = TempDir::new("oversized");
+    let big_path = tmp.0.join("huge_4k_video.mp4");
+    let file = fs::File::create(&big_path).unwrap();
+    // Sparse 25 MiB file (> 20 MiB MAX_STICKER_BYTES) uses negligible disk blocks.
+    file.set_len(MAX_STICKER_BYTES as u64 + 5 * 1024 * 1024)
+        .unwrap();
+    drop(file);
+
+    let err = read_bounded_sticker_file(&big_path).unwrap_err();
+    assert!(err.contains("20 MB"), "unexpected error: {err}");
+
+    let store = StickerStore::open(&tmp.0).unwrap();
+    let import_err = store.import_file(&big_path, None, None).unwrap_err();
+    assert!(import_err.contains("20 MB"), "unexpected error: {import_err}");
+    assert_eq!(store.total_count(), 0);
+}
+
+#[test]
+fn sticker_store_enforces_low_memory_pragmas_and_startup_orphan_gc() {
+    let tmp = TempDir::new("pragmas_gc");
+    let live_blob;
+    let live_thumb;
+    {
+        let store = StickerStore::open(&tmp.0).unwrap();
+        let added = store
+            .import_bytes(&sample_png(7), None, Some("keep"))
+            .unwrap();
+        let item = added.item();
+        live_blob = item.blob_rel.clone();
+        live_thumb = item.thumb_rel.clone();
+        store.shrink_memory();
+
+        // Plant crash leftovers in tmp/, blobs/, and thumbs/
+        let root = store.root_dir();
+        fs::write(root.join("tmp").join("sticker-crash.tmp"), b"partial").unwrap();
+        fs::write(root.join("blobs").join("orphan.png"), b"orphan-blob").unwrap();
+        fs::write(root.join("thumbs").join("orphan.png"), b"orphan-thumb").unwrap();
+    }
+
+    // Reopen must self-heal tmp/ and orphan blobs/thumbs while keeping live sticker intact.
+    let reopened = StickerStore::open(&tmp.0).unwrap();
+    let root = reopened.root_dir();
+    assert!(!root.join("tmp").join("sticker-crash.tmp").exists());
+    assert!(!root.join("blobs").join("orphan.png").exists());
+    assert!(!root.join("thumbs").join("orphan.png").exists());
+    assert!(root.join("blobs").join(&live_blob).is_file());
+    assert!(root.join("thumbs").join(&live_thumb).is_file());
+    assert_eq!(reopened.total_count(), 1);
+
+    // Verify low-memory PRAGMAs on stickers.db (matching ClipboardDb)
+    let conn = rusqlite::Connection::open(root.join("stickers.db")).unwrap();
+    let journal_mode: String = conn
+        .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+}
+
+#[test]
+fn property_sticker_store_invariants_and_shared_2mib_bitmap_budget() {
+    let tmp = TempDir::new("prop");
+    let store = StickerStore::open(&tmp.0).unwrap();
+
+    // Deterministic LCG property test over 120 randomized CRUD operations.
+    let mut rng: u64 = 0x5eed_cafe_1234_5678;
+    let mut next_u64 = || {
+        rng = rng
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        rng
+    };
+
+    let mut live_ids: Vec<i64> = Vec::new();
+    let mut pack_seq = 0usize;
+
+    for step in 0..120usize {
+        let op = (next_u64() >> 32) % 6;
+        match op {
+            0 | 1 => {
+                // Import unique or duplicate PNG/GIF
+                let seed = ((next_u64() >> 24) % 40) as u8;
+                let data = if seed == 0 {
+                    sample_gif89a()
+                } else {
+                    sample_png(seed)
+                };
+                let packs = store.list_packs().unwrap();
+                let pid = packs[(next_u64() as usize) % packs.len()].id;
+                let res = store
+                    .import_bytes(&data, Some(pid), Some(&format!("tag_{step}")))
+                    .unwrap();
+                if res.is_added() {
+                    live_ids.push(res.item().id);
+                }
+            }
+            2 => {
+                // Create a new pack
+                pack_seq += 1;
+                let _ = store.create_pack(&format!("分组_{pack_seq}"));
+            }
+            3 if !live_ids.is_empty() => {
+                // Move sticker to another pack
+                let sid = live_ids[(next_u64() as usize) % live_ids.len()];
+                let packs = store.list_packs().unwrap();
+                let pid = packs[(next_u64() as usize) % packs.len()].id;
+                store.move_to_pack(sid, pid).unwrap();
+            }
+            4 => {
+                // Delete a pack (must never delete the last pack and must never lose stickers)
+                let packs = store.list_packs().unwrap();
+                let before_total = store.total_count();
+                let target = packs[(next_u64() as usize) % packs.len()].id;
+                if packs.len() <= 1 {
+                    assert!(store.delete_pack(target).is_err());
+                } else {
+                    store.delete_pack(target).unwrap();
+                    assert_eq!(store.total_count(), before_total);
+                }
+            }
+            5 if !live_ids.is_empty() => {
+                // Delete a sticker and verify files are removed immediately
+                let idx = (next_u64() as usize) % live_ids.len();
+                let sid = live_ids.swap_remove(idx);
+                assert!(store.delete_sticker(sid).unwrap());
+            }
+            _ => {}
+        }
+
+        // Assert invariants on every single step:
+        let packs = store.list_packs().unwrap();
+        assert!(!packs.is_empty(), "must always retain at least one pack");
+        let sum_pack_counts: usize = packs.iter().map(|p| p.count).sum();
+        let total = store.total_count();
+        assert_eq!(sum_pack_counts, total);
+        assert_eq!(total, live_ids.len());
+    }
+
+    // Verify exact 1:1 parity between DB rows and files on disk (zero orphan files).
+    let root = store.root_dir();
+    let blob_files = fs::read_dir(root.join("blobs")).unwrap().count();
+    let thumb_files = fs::read_dir(root.join("thumbs")).unwrap().count();
+    assert_eq!(blob_files, live_ids.len());
+    assert_eq!(thumb_files, live_ids.len());
+
+    // Shared 2 MiB BoundedBitmapCache invariant: interleaved positive history IDs and negative
+    // sticker IDs must never collide and must never exceed IMAGE_MEMORY_CACHE_BUDGET_BYTES.
+    let mut cache = BoundedBitmapCache::default();
+    let gen = cache.generation();
+    let big_rgba = vec![200u8; 192 * 192 * 4]; // 147,456 B per thumbnail
+    let big_png = encode_rgba_png(192, 192, &big_rgba).unwrap();
+    for id in 1i64..=30 {
+        let hist_bmp = decode_png_to_bitmap_bounded(&big_png).unwrap();
+        let sticker_bmp = decode_png_to_bitmap_bounded(&big_png).unwrap();
+        assert_ne!((id, THUMB_MAX_PX), sticker_thumb_cache_key(id));
+        cache.insert_if_current(gen, (id, THUMB_MAX_PX), hist_bmp);
+        assert!(cache.used_bytes() <= IMAGE_MEMORY_CACHE_BUDGET_BYTES);
+        cache.insert_if_current(gen, sticker_thumb_cache_key(id), sticker_bmp);
+        assert!(cache.used_bytes() <= IMAGE_MEMORY_CACHE_BUDGET_BYTES);
+    }
+    assert!(cache.used_bytes() > 0);
+    cache.reset_generation();
+    assert_eq!(cache.used_bytes(), 0);
 }

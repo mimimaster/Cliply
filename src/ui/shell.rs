@@ -80,6 +80,10 @@ enum BgEvent {
         checked_at_ms: i64,
         result: Result<Option<UpdateInfo>, String>,
     },
+    StickerImported {
+        notify_os: bool,
+        result: Result<String, String>,
+    },
 }
 
 struct SettingsApplyOutcome {
@@ -293,7 +297,7 @@ fn decode_or_rebuild_thumb(store: &ClipboardStore, item_id: i64) -> Option<Bitma
 
 pub struct CliplyApp {
     store: ClipboardStore,
-    stickers: StickerStore,
+    stickers: Option<StickerStore>,
     shared_settings: Arc<Mutex<AppSettings>>,
     ignore_next_once: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
@@ -344,14 +348,13 @@ pub struct CliplyApp {
 impl CliplyApp {
     pub fn new(
         store: ClipboardStore,
-        stickers: StickerStore,
         instance_guard: Option<SingleInstanceGuard>,
     ) -> Self {
         let initial_settings = store.settings();
         let (tx, rx) = mpsc::channel();
         Self {
             store,
-            stickers,
+            stickers: None,
             shared_settings: Arc::new(Mutex::new(initial_settings)),
             ignore_next_once: Arc::new(AtomicBool::new(false)),
             running: Arc::new(AtomicBool::new(true)),
@@ -704,56 +707,71 @@ impl CliplyApp {
             }
         }
 
-        if self.registered_sticker_chord.as_deref() != Some(desired.sticker_shortcut.as_str()) {
-            if let Some(new_chord) = Shortcut::parse(&desired.sticker_shortcut) {
-                let prev_chord = self.sticker_chord_id.take();
-                if let Some(old) = prev_chord {
-                    shortcuts.unregister(old);
-                }
-                if let Err(err) = shortcuts.register(new_chord, "Open Cliply sticker picker") {
-                    eprintln!("[cliply] sticker hotkey rejected ({new_chord}): {err}");
-                    if let Some(old) = prev_chord {
-                        let _ = shortcuts.register(old, "Open Cliply sticker picker");
-                        self.sticker_chord_id = Some(old);
-                    }
-                    desired.sticker_shortcut = prev.sticker_shortcut.clone();
-                    warning = Some(format!("表情面板快捷键 {new_chord} 已被占用，已保留原设置"));
-                } else {
-                    self.registered_sticker_chord = Some(desired.sticker_shortcut.clone());
-                    self.sticker_chord_id = Some(new_chord);
-                }
-            } else {
-                desired.sticker_shortcut = prev.sticker_shortcut.clone();
-                warning = Some("表情面板快捷键格式无效，已保留原设置".to_string());
-            }
-        }
-
-        if self.registered_quick_save_sticker_chord.as_deref()
-            != Some(desired.quick_save_sticker_shortcut.as_str())
+        #[cfg(target_os = "macos")]
         {
-            if let Some(new_chord) = Shortcut::parse(&desired.quick_save_sticker_shortcut) {
-                let prev_chord = self.quick_save_sticker_chord_id.take();
-                if let Some(old) = prev_chord {
-                    shortcuts.unregister(old);
-                }
-                if let Err(err) =
-                    shortcuts.register(new_chord, "Save clipboard image as Cliply sticker")
-                {
-                    eprintln!("[cliply] quick-save sticker hotkey rejected ({new_chord}): {err}");
-                    if let Some(old) = prev_chord {
-                        let _ = shortcuts.register(old, "Save clipboard image as Cliply sticker");
-                        self.quick_save_sticker_chord_id = Some(old);
+            let desired_sticker = desired.sticker_shortcut.trim();
+            if self.registered_sticker_chord.as_deref() != Some(desired_sticker) {
+                if desired_sticker.is_empty() {
+                    if let Some(old) = self.sticker_chord_id.take() {
+                        shortcuts.unregister(old);
                     }
-                    desired.quick_save_sticker_shortcut = prev.quick_save_sticker_shortcut.clone();
-                    warning = Some(format!("秒收表情快捷键 {new_chord} 已被占用，已保留原设置"));
+                    self.registered_sticker_chord = Some(String::new());
+                } else if let Some(new_chord) = Shortcut::parse(desired_sticker) {
+                    let prev_chord = self.sticker_chord_id.take();
+                    if let Some(old) = prev_chord {
+                        shortcuts.unregister(old);
+                    }
+                    if let Err(err) = shortcuts.register(new_chord, "Open Cliply sticker picker") {
+                        eprintln!("[cliply] sticker hotkey rejected ({new_chord}): {err}");
+                        if let Some(old) = prev_chord {
+                            let _ = shortcuts.register(old, "Open Cliply sticker picker");
+                            self.sticker_chord_id = Some(old);
+                        }
+                        desired.sticker_shortcut = prev.sticker_shortcut.clone();
+                        warning = Some(format!("表情面板快捷键 {new_chord} 已被占用，已保留原设置"));
+                    } else {
+                        self.registered_sticker_chord = Some(desired_sticker.to_string());
+                        self.sticker_chord_id = Some(new_chord);
+                    }
                 } else {
-                    self.registered_quick_save_sticker_chord =
-                        Some(desired.quick_save_sticker_shortcut.clone());
-                    self.quick_save_sticker_chord_id = Some(new_chord);
+                    desired.sticker_shortcut = prev.sticker_shortcut.clone();
+                    warning = Some("表情面板快捷键格式无效，已保留原设置".to_string());
                 }
-            } else {
-                desired.quick_save_sticker_shortcut = prev.quick_save_sticker_shortcut.clone();
-                warning = Some("秒收表情快捷键格式无效，已保留原设置".to_string());
+            }
+
+            let desired_quick = desired.quick_save_sticker_shortcut.trim();
+            if self.registered_quick_save_sticker_chord.as_deref() != Some(desired_quick) {
+                if desired_quick.is_empty() {
+                    if let Some(old) = self.quick_save_sticker_chord_id.take() {
+                        shortcuts.unregister(old);
+                    }
+                    self.registered_quick_save_sticker_chord = Some(String::new());
+                } else if let Some(new_chord) = Shortcut::parse(desired_quick) {
+                    let prev_chord = self.quick_save_sticker_chord_id.take();
+                    if let Some(old) = prev_chord {
+                        shortcuts.unregister(old);
+                    }
+                    if let Err(err) =
+                        shortcuts.register(new_chord, "Save clipboard image as Cliply sticker")
+                    {
+                        eprintln!("[cliply] quick-save sticker hotkey rejected ({new_chord}): {err}");
+                        if let Some(old) = prev_chord {
+                            let _ =
+                                shortcuts.register(old, "Save clipboard image as Cliply sticker");
+                            self.quick_save_sticker_chord_id = Some(old);
+                        }
+                        desired.quick_save_sticker_shortcut =
+                            prev.quick_save_sticker_shortcut.clone();
+                        warning =
+                            Some(format!("秒收表情快捷键 {new_chord} 已被占用，已保留原设置"));
+                    } else {
+                        self.registered_quick_save_sticker_chord = Some(desired_quick.to_string());
+                        self.quick_save_sticker_chord_id = Some(new_chord);
+                    }
+                } else {
+                    desired.quick_save_sticker_shortcut = prev.quick_save_sticker_shortcut.clone();
+                    warning = Some("秒收表情快捷键格式无效，已保留原设置".to_string());
+                }
             }
         }
 
@@ -982,7 +1000,21 @@ impl CliplyApp {
         opts
     }
 
+    /// Lazily opens `stickers.db` on first sticker access so users who never open stickers
+    /// pay zero extra SQLite connections, directories, or page cache at startup/idle.
+    fn ensure_stickers(&mut self) -> Result<StickerStore, String> {
+        if let Some(ref store) = self.stickers {
+            return Ok(store.clone());
+        }
+        let opened = StickerStore::open(self.store.data_dir())?;
+        self.stickers = Some(opened.clone());
+        Ok(opened)
+    }
+
     fn open_sticker_picker(&mut self, app: &mut AppControl<'_>) {
+        let Ok(stickers) = self.ensure_stickers() else {
+            return;
+        };
         self.sticker_esc_dismiss.store(false, Ordering::Release);
         self.paste_target = platform::record_paste_target();
         let settings = self.store.settings();
@@ -999,7 +1031,7 @@ impl CliplyApp {
         );
         let mut state = StickerPickerState::new();
         state.opened_origin = Some((ox, oy));
-        state.reload(&self.stickers);
+        state.reload(&stickers, &mut self.thumbs);
         self.sticker_picker = Some(state);
         app.open_window(
             sticker_picker_window(),
@@ -1029,29 +1061,44 @@ impl CliplyApp {
         if let Some(ctrl) = app {
             ctrl.close_window(sticker_picker_window());
         }
-        platform::release_memory_pressure();
+        if self.picker.is_none() && self.manager.is_none() {
+            self.invalidate_media_state(true);
+        } else {
+            if let Some(s) = self.stickers.as_ref() {
+                s.shrink_memory();
+            }
+            platform::release_memory_pressure();
+        }
     }
 
     fn refresh_stickers_views(&mut self) {
+        if self.sticker_picker.is_none()
+            && !self.manager.as_ref().is_some_and(|m| m.sticker_loaded)
+        {
+            return;
+        }
+        let Ok(stickers) = self.ensure_stickers() else {
+            return;
+        };
         if let Some(sp) = self.sticker_picker.as_mut() {
-            sp.reload(&self.stickers);
+            sp.reload(&stickers, &mut self.thumbs);
         }
         if let Some(m) = self.manager.as_mut() {
             if m.sticker_loaded {
-                m.reload_stickers(&self.stickers);
+                m.reload_stickers(&stickers, &mut self.thumbs);
             }
         }
     }
 
     fn handle_sticker_paste(&mut self, id: i64, force_copy_only: bool) -> Result<(), String> {
-        let item = self
-            .stickers
+        let stickers = self.ensure_stickers()?;
+        let item = stickers
             .get(id)?
             .ok_or_else(|| "该表情已不存在".to_string())?;
-        let blob_path = self.stickers.blob_path(&item.blob_rel);
+        let blob_path = stickers.blob_path(&item.blob_rel);
         let written_change_count =
             platform::write_sticker_to_pasteboard(&blob_path, item.format.is_gif())?;
-        let _ = self.stickers.record_use(id);
+        let _ = stickers.record_use(id);
 
         let target = self.paste_target;
         let auto_paste = self.store.settings().auto_paste && !force_copy_only;
@@ -1082,28 +1129,66 @@ impl CliplyApp {
     }
 
     fn save_clipboard_image_as_sticker(&mut self, notify_os: bool) -> Result<String, String> {
-        let Some((bytes, label)) = platform::read_current_clipboard_image()? else {
-            let msg = "当前剪贴板中没有图片或 GIF".to_string();
+        let clipboard_item = match platform::read_current_clipboard_image() {
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                let msg = "当前剪贴板中没有图片或 GIF".to_string();
+                if notify_os {
+                    platform::show_sticker_notification(&msg);
+                }
+                return Err(msg);
+            }
+            Err(err) => {
+                if notify_os {
+                    platform::show_sticker_notification(&err);
+                }
+                return Err(err);
+            }
+        };
+        let stickers = match self.ensure_stickers() {
+            Ok(s) => s,
+            Err(err) => {
+                if notify_os {
+                    platform::show_sticker_notification(&err);
+                }
+                return Err(err);
+            }
+        };
+        let (bytes, label) = clipboard_item;
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        // Run decoding / AVFoundation MP4-to-GIF transcoding off the CPUI main thread.
+        let spawn_res = thread::Builder::new()
+            .name("cliply-sticker-import".to_string())
+            .spawn(move || {
+                let result = stickers
+                    .import_bytes(&bytes, None, label.as_deref())
+                    .map(|res| {
+                        if res.is_added() {
+                            if res.item().format.is_gif() {
+                                "已收藏 GIF 动图到表情包".to_string()
+                            } else {
+                                "已收藏图片到表情包".to_string()
+                            }
+                        } else {
+                            "该图片已在表情包中".to_string()
+                        }
+                    });
+                stickers.shrink_memory();
+                platform::release_memory_pressure();
+                let _ = tx.send(BgEvent::StickerImported { notify_os, result });
+                if let Some(w) = waker {
+                    w.wake();
+                }
+            });
+        if let Err(err) = spawn_res {
+            let msg = format!("后台导入表情失败：{err}");
             if notify_os {
-                Self::os_notify(&msg);
+                platform::show_sticker_notification(&msg);
             }
             return Err(msg);
-        };
-        let res = self.stickers.import_bytes(&bytes, None, label.as_deref())?;
-        self.refresh_stickers_views();
-        let msg = if res.is_added() {
-            if res.item().format.is_gif() {
-                "已收藏 GIF 动图到表情包".to_string()
-            } else {
-                "已收藏图片到表情包".to_string()
-            }
-        } else {
-            "该图片已在表情包中".to_string()
-        };
-        if notify_os {
-            Self::os_notify(&msg);
         }
-        Ok(msg)
+        Ok("正在收藏到表情包…".to_string())
     }
 
     fn save_history_image_as_sticker(&mut self, item_id: i64) -> Result<String, String> {
@@ -1114,30 +1199,14 @@ impl CliplyApp {
         let Some(ref blob_path) = detail.image_blob_path else {
             return Err("该记录不是图片或原件已清理".to_string());
         };
-        let res = self.stickers.import_file(blob_path, None, None)?;
+        let stickers = self.ensure_stickers()?;
+        let res = stickers.import_file(blob_path, None, None)?;
         self.refresh_stickers_views();
         Ok(if res.is_added() {
             "已加入本地表情包".to_string()
         } else {
             "该图片已在表情包中".to_string()
         })
-    }
-
-    fn os_notify(message: &str) {
-        #[cfg(target_os = "macos")]
-        {
-            let script = format!(
-                "display notification \"{}\" with title \"Cliply 表情包\"",
-                message.replace('"', "\\\"")
-            );
-            let _ = std::process::Command::new("/usr/bin/osascript")
-                .args(["-e", &script])
-                .spawn();
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = message;
-        }
     }
 
     fn open_manager(&mut self, app: &mut AppControl<'_>) {
@@ -1195,6 +1264,9 @@ impl CliplyApp {
         }
         if shrink_db {
             self.store.shrink_memory();
+            if let Some(s) = self.stickers.as_ref() {
+                s.shrink_memory();
+            }
         }
         platform::release_memory_pressure();
     }
@@ -1882,6 +1954,18 @@ impl App for CliplyApp {
                         }
                     }
                 }
+                BgEvent::StickerImported { notify_os, result } => {
+                    self.refresh_stickers_views();
+                    let msg = match result {
+                        Ok(m) | Err(m) => m,
+                    };
+                    if notify_os {
+                        platform::show_sticker_notification(&msg);
+                    }
+                    if let Some(m) = self.manager.as_mut() {
+                        m.toast_message = Some(msg);
+                    }
+                }
             }
         }
 
@@ -1945,10 +2029,16 @@ impl App for CliplyApp {
 
         if win == sticker_picker_window() {
             let settings = self.store.settings();
+            let Ok(stickers) = self.ensure_stickers() else {
+                self.close_sticker_picker(None);
+                ui.close_window();
+                return;
+            };
             let action = match self.sticker_picker.as_mut() {
                 Some(sp) => sp.ui(
                     ui,
-                    &self.stickers,
+                    &stickers,
+                    &mut self.thumbs,
                     settings.panel_style,
                     settings.theme_mode,
                     settings.window_opacity,
@@ -2138,11 +2228,19 @@ impl App for CliplyApp {
         if win == manager_window() {
             let ax_trusted = platform::ax_is_trusted();
             let quota_warn = self.quota_warning.clone();
+            if self
+                .manager
+                .as_ref()
+                .is_some_and(|m| m.tab == ManagerTab::Stickers)
+            {
+                let _ = self.ensure_stickers();
+            }
+            let stickers_ref = self.stickers.as_ref();
             let action = match self.manager.as_mut() {
                 Some(manager) => manager.ui(
                     ui,
                     &mut self.thumbs,
-                    &self.stickers,
+                    stickers_ref,
                     ax_trusted,
                     quota_warn.as_deref(),
                 ),
@@ -2237,30 +2335,31 @@ impl App for CliplyApp {
                         m.toast_message = Some(msg);
                     }
                 }
-                ManagerAction::CopySticker { id } => match self.stickers.get(id) {
-                    Ok(Some(item)) => {
-                        let blob_path = self.stickers.blob_path(&item.blob_rel);
-                        let msg = match platform::write_sticker_to_pasteboard(
-                            &blob_path,
-                            item.format.is_gif(),
-                        ) {
-                            Ok(_) => {
-                                let _ = self.stickers.record_use(id);
-                                "已复制表情到剪贴板".to_string()
+                ManagerAction::CopySticker { id } => {
+                    let msg = match self.ensure_stickers().and_then(|s| {
+                        let item = s.get(id)?;
+                        Ok((s, item))
+                    }) {
+                        Ok((stickers, Some(item))) => {
+                            let blob_path = stickers.blob_path(&item.blob_rel);
+                            match platform::write_sticker_to_pasteboard(
+                                &blob_path,
+                                item.format.is_gif(),
+                            ) {
+                                Ok(_) => {
+                                    let _ = stickers.record_use(id);
+                                    Some("已复制表情到剪贴板".to_string())
+                                }
+                                Err(e) => Some(e),
                             }
-                            Err(e) => e,
-                        };
-                        if let Some(m) = self.manager.as_mut() {
-                            m.toast_message = Some(msg);
                         }
+                        Ok((_, None)) => None,
+                        Err(e) => Some(e),
+                    };
+                    if let (Some(msg), Some(m)) = (msg, self.manager.as_mut()) {
+                        m.toast_message = Some(msg);
                     }
-                    Ok(None) => {}
-                    Err(e) => {
-                        if let Some(m) = self.manager.as_mut() {
-                            m.toast_message = Some(e);
-                        }
-                    }
-                },
+                }
                 ManagerAction::OpenStickerPicker => {
                     self.pending_open_stickers = true;
                     if let Some(w) = self.waker.as_ref() {
@@ -2661,13 +2760,6 @@ pub fn run_app() -> Result<(), cpui::Error> {
             return Ok(());
         }
     };
-    let stickers = match StickerStore::open(&data_dir) {
-        Ok(s) => s,
-        Err(err) => {
-            eprintln!("[cliply] failed to open sticker store: {err}");
-            return Ok(());
-        }
-    };
     let s = store.settings();
     let (light, dark) = themes_for_appearance(s.panel_style, s.theme_mode, s.opacity_factor());
     let mut options = Options::new("Cliply").app_id(APP_ID).themes(light, dark);
@@ -2680,7 +2772,7 @@ pub fn run_app() -> Result<(), cpui::Error> {
         font_set.ui = vec![FontSpec::Path(font_path)];
         options = options.fonts(font_set);
     }
-    let mut app = CliplyApp::new(store, stickers, instance_guard);
+    let mut app = CliplyApp::new(store, instance_guard);
     for arg in &args {
         match arg.as_str() {
             "--picker" => app.pending_open_picker = true,

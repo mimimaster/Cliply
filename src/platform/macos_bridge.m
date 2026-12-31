@@ -625,17 +625,21 @@ static CliplyLazyImageProvider *g_active_lazy_provider = nil;
 - (void)pasteboard:(NSPasteboard *)pasteboard item:(NSPasteboardItem *)item provideDataForType:(NSPasteboardType)type {
     (void)pasteboard;
     @autoreleasepool {
-        NSData *pngData = [self mappedBlobData];
-        if (!pngData || pngData.length == 0) {
+        NSData *blobData = [self mappedBlobData];
+        if (!blobData || blobData.length == 0) {
+            return;
+        }
+        if ([type isEqualToString:@"com.compuserve.gif"]) {
+            [item setData:blobData forType:@"com.compuserve.gif"];
             return;
         }
         if ([type isEqualToString:NSPasteboardTypePNG]) {
-            [item setData:pngData forType:NSPasteboardTypePNG];
+            [item setData:blobData forType:NSPasteboardTypePNG];
             return;
         }
         if ([type isEqualToString:NSPasteboardTypeTIFF]) {
             NSDictionary *srcOpts = @{(__bridge id)kCGImageSourceShouldCache : @NO};
-            CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)pngData, (__bridge CFDictionaryRef)srcOpts);
+            CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)blobData, (__bridge CFDictionaryRef)srcOpts);
             if (!src) {
                 return;
             }
@@ -723,10 +727,10 @@ int cliply_write_lazy_image_to_pasteboard(
     }
 }
 
-/// Publishes an animated GIF sticker to the general pasteboard with both `public.file-url`
+/// Publishes an animated GIF sticker to the general pasteboard lazily with `public.file-url`
 /// (so Chromium/Safari/Electron web editors receive an authentic animated `image/gif` File on Cmd+V)
-/// and `com.compuserve.gif` data (for native macOS apps), plus Cliply's self-marker UTI so our
-/// clipboard history poller ignores it.
+/// and an fd-backed lazy `com.compuserve.gif` provider (avoiding eager 20 MiB heap reads), plus
+/// Cliply's self-marker UTI so our clipboard history poller ignores it.
 int cliply_write_gif_to_pasteboard(
     const char *blob_path,
     const char *self_marker_uti,
@@ -741,25 +745,40 @@ int cliply_write_gif_to_pasteboard(
         if (!nsPath || !markerType) {
             return 0;
         }
-        NSData *gifData = [NSData dataWithContentsOfFile:nsPath];
-        if (!gifData || gifData.length == 0) {
+        int fd = open(blob_path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            return 0;
+        }
+        struct stat st;
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+            close(fd);
             return 0;
         }
         NSURL *fileUrl = [NSURL fileURLWithPath:nsPath];
         if (!fileUrl) {
+            close(fd);
             return 0;
         }
 
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
         [pb clearContents];
 
+        CliplyLazyImageProvider *provider = [[CliplyLazyImageProvider alloc] init];
+        provider.blobPath = nsPath;
+        provider.blobFd = fd;
+        g_active_lazy_provider = provider;
+
         NSPasteboardItem *item = [[NSPasteboardItem alloc] init];
         [item setData:[@"1" dataUsingEncoding:NSUTF8StringEncoding] forType:markerType];
         [item setString:fileUrl.absoluteString forType:NSPasteboardTypeFileURL];
-        [item setData:gifData forType:@"com.compuserve.gif"];
+        [item setDataProvider:provider forTypes:@[@"com.compuserve.gif"]];
 
         BOOL ok = [pb writeObjects:@[item]];
         if (!ok) {
+            [provider closeFd];
+            if (g_active_lazy_provider == provider) {
+                g_active_lazy_provider = nil;
+            }
             return 0;
         }
         if (out_change_count) {
@@ -1036,7 +1055,7 @@ void cliply_install_sticker_esc_dismiss(
 
         g_sticker_esc_monitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *event) {
             NSWindow *target = g_sticker_esc_window;
-            if (!target || !target.isVisible) {
+            if (!target || !target.isVisible || (!target.isKeyWindow && event.window != target)) {
                 return event;
             }
             if (event.keyCode == 53) {
@@ -1144,11 +1163,10 @@ int cliply_convert_video_to_gif(
             gen.requestedTimeToleranceBefore = kCMTimeZero;
             gen.requestedTimeToleranceAfter = kCMTimeZero;
 
-            CFMutableArrayRef frames = CFArrayCreateMutable(kCFAllocatorDefault, (CFIndex)frameCount, &kCFTypeArrayCallBacks);
-            if (!frames) {
-                return -6;
-            }
-
+            // Stream frames directly into CGImageDestination while holding at most one prior
+            // CGImageRef (< 1 MiB) instead of buffering all 180 decoded frames (~158 MiB peak).
+            CGImageRef firstImg = NULL;
+            NSUInteger firstIdx = 0;
             uint32_t firstW = 0;
             uint32_t firstH = 0;
             for (NSUInteger i = 0; i < frameCount; i++) {
@@ -1163,7 +1181,6 @@ int cliply_convert_video_to_gif(
                     CGImageRef cgImg = [gen copyCGImageAtTime:t actualTime:NULL error:NULL];
                     #pragma clang diagnostic pop
                     if (!cgImg) {
-                        // Retry with relaxed tolerance if exact frame seek fails on sparse keyframes.
                         gen.requestedTimeToleranceBefore = CMTimeMakeWithSeconds(0.15, 600);
                         gen.requestedTimeToleranceAfter = CMTimeMakeWithSeconds(0.15, 600);
                         #pragma clang diagnostic push
@@ -1174,23 +1191,25 @@ int cliply_convert_video_to_gif(
                         gen.requestedTimeToleranceAfter = kCMTimeZero;
                     }
                     if (cgImg) {
-                        if (firstW == 0) {
-                            firstW = (uint32_t)CGImageGetWidth(cgImg);
-                            firstH = (uint32_t)CGImageGetHeight(cgImg);
+                        firstW = (uint32_t)CGImageGetWidth(cgImg);
+                        firstH = (uint32_t)CGImageGetHeight(cgImg);
+                        if (firstW > 0 && firstH > 0) {
+                            firstImg = cgImg;
+                            firstIdx = i;
+                            break;
                         }
-                        CFArrayAppendValue(frames, cgImg);
                         CGImageRelease(cgImg);
                     }
                 }
             }
 
-            CFIndex actualCount = CFArrayGetCount(frames);
-            if (actualCount <= 0 || firstW == 0 || firstH == 0) {
-                CFRelease(frames);
+            if (!firstImg || firstW == 0 || firstH == 0) {
+                if (firstImg) CGImageRelease(firstImg);
                 return -7;
             }
 
-            double actualDelay = (actualCount > 1) ? (effectiveDur / (double)actualCount) : 0.1;
+            NSUInteger remainingCount = frameCount - firstIdx;
+            double actualDelay = (remainingCount > 1) ? (effectiveDur / (double)remainingCount) : 0.1;
             if (actualDelay < 0.04) actualDelay = 0.04;
             if (actualDelay > 1.0) actualDelay = 1.0;
 
@@ -1199,11 +1218,11 @@ int cliply_convert_video_to_gif(
             CGImageDestinationRef dest = CGImageDestinationCreateWithData(
                 (__bridge CFMutableDataRef)gifData,
                 gifUti,
-                (size_t)actualCount,
+                (size_t)remainingCount,
                 NULL
             );
             if (!dest) {
-                CFRelease(frames);
+                CGImageRelease(firstImg);
                 return -8;
             }
 
@@ -1221,14 +1240,44 @@ int cliply_convert_video_to_gif(
                 },
             };
 
-            for (CFIndex i = 0; i < actualCount; i++) {
-                CGImageRef cgImg = (CGImageRef)CFArrayGetValueAtIndex(frames, i);
-                CGImageDestinationAddImage(dest, cgImg, (__bridge CFDictionaryRef)frameProps);
+            CGImageDestinationAddImage(dest, firstImg, (__bridge CFDictionaryRef)frameProps);
+            CGImageRef prevImg = firstImg;
+
+            for (NSUInteger i = firstIdx + 1; i < frameCount; i++) {
+                @autoreleasepool {
+                    double sec = (frameCount > 1) ? ((double)i * frameDelay) : 0.0;
+                    if (sec >= durationSec) {
+                        sec = fmax(0.0, durationSec - 0.01);
+                    }
+                    CMTime t = CMTimeMakeWithSeconds(sec, 600);
+                    #pragma clang diagnostic push
+                    #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                    CGImageRef cgImg = [gen copyCGImageAtTime:t actualTime:NULL error:NULL];
+                    #pragma clang diagnostic pop
+                    if (!cgImg) {
+                        gen.requestedTimeToleranceBefore = CMTimeMakeWithSeconds(0.15, 600);
+                        gen.requestedTimeToleranceAfter = CMTimeMakeWithSeconds(0.15, 600);
+                        #pragma clang diagnostic push
+                        #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                        cgImg = [gen copyCGImageAtTime:t actualTime:NULL error:NULL];
+                        #pragma clang diagnostic pop
+                        gen.requestedTimeToleranceBefore = kCMTimeZero;
+                        gen.requestedTimeToleranceAfter = kCMTimeZero;
+                    }
+                    if (cgImg) {
+                        CGImageDestinationAddImage(dest, cgImg, (__bridge CFDictionaryRef)frameProps);
+                        CGImageRelease(prevImg);
+                        prevImg = cgImg;
+                    } else {
+                        // Keep exact frame slot count and steady cadence if a single keyframe seek fails.
+                        CGImageDestinationAddImage(dest, prevImg, (__bridge CFDictionaryRef)frameProps);
+                    }
+                }
             }
 
+            CGImageRelease(prevImg);
             BOOL finalized = CGImageDestinationFinalize(dest);
             CFRelease(dest);
-            CFRelease(frames);
 
             if (!finalized || gifData.length < 6) {
                 return -9;
@@ -1241,7 +1290,7 @@ int cliply_convert_video_to_gif(
             memcpy(buf, gifData.bytes, gifData.length);
             // ImageIO sometimes emits a GIF87a header even with GCE/NETSCAPE2.0 animation blocks;
             // normalize animated outputs to standard GIF89a for maximum web/IM compatibility.
-            if (actualCount > 1 && gifData.length >= 6 && memcmp(buf, "GIF87a", 6) == 0) {
+            if (remainingCount > 1 && gifData.length >= 6 && memcmp(buf, "GIF87a", 6) == 0) {
                 memcpy(buf, "GIF89a", 6);
             }
             *out_gif = buf;

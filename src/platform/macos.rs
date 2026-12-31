@@ -899,18 +899,23 @@ pub fn write_sticker_to_pasteboard(blob_path: &Path, is_gif: bool) -> Result<i64
 
 /// Reads the current macOS clipboard image bytes (preserving animated GIF when present,
 /// or reading a copied local image file URL) for one-key quick saving to stickers.
+/// Strictly checks `MAX_STICKER_BYTES` BEFORE reading files or copying NSData into Rust RAM.
 pub fn read_current_clipboard_image() -> Result<Option<super::ClipboardImageBytes>, String> {
+    let max_bytes = crate::storage::stickers::MAX_STICKER_BYTES;
     objc2::rc::autoreleasepool(|_| {
         let pb = NSPasteboard::generalPasteboard();
         // 1. Prefer raw animated GIF if present on pasteboard
         let gif_type = NSString::from_str("com.compuserve.gif");
         if let Some(data) = pb.dataForType(&gif_type) {
+            if data.len() > max_bytes {
+                return Err("图片体积超过 20 MB 上限".to_string());
+            }
             let bytes = data.to_vec();
             if !bytes.is_empty() {
                 return Ok(Some((bytes, None)));
             }
         }
-        // 2. Check copied local image file URL (preserves GIF/WebP/PNG/JPG + filename label!)
+        // 2. Check copied local image/video file URL (bounded metadata check before read)
         let paths = read_pasteboard_file_urls(&pb);
         for raw_path in paths {
             let p = Path::new(&raw_path);
@@ -934,21 +939,21 @@ pub fn read_current_clipboard_image() -> Result<Option<super::ClipboardImageByte
                     | "mov"
                     | "m4v"
             ) {
-                if let Ok(bytes) = std::fs::read(p) {
-                    if !bytes.is_empty() {
-                        let label = p
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty());
-                        return Ok(Some((bytes, label)));
-                    }
-                }
+                let bytes = crate::storage::stickers::read_bounded_sticker_file(p)?;
+                let label = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                return Ok(Some((bytes, label)));
             }
         }
         // 3. Fallback to PNG / TIFF image data on pasteboard
         let png_type = unsafe { NSPasteboardTypePNG };
         if let Some(data) = pb.dataForType(png_type) {
+            if data.len() > max_bytes {
+                return Err("图片体积超过 20 MB 上限".to_string());
+            }
             let bytes = data.to_vec();
             if !bytes.is_empty() {
                 return Ok(Some((bytes, None)));
@@ -956,6 +961,9 @@ pub fn read_current_clipboard_image() -> Result<Option<super::ClipboardImageByte
         }
         let tiff_type = unsafe { NSPasteboardTypeTIFF };
         if let Some(data) = pb.dataForType(tiff_type) {
+            if data.len() > max_bytes {
+                return Err("图片体积超过 20 MB 上限".to_string());
+            }
             let bytes = data.to_vec();
             if !bytes.is_empty() {
                 return Ok(Some((bytes, None)));
@@ -963,6 +971,22 @@ pub fn read_current_clipboard_image() -> Result<Option<super::ClipboardImageByte
         }
         Ok(None)
     })
+}
+
+/// Shows a macOS user notification without interpolating arbitrary text into AppleScript source.
+pub fn show_sticker_notification(message: &str) {
+    let _ = std::process::Command::new("/usr/bin/osascript")
+        .args([
+            "-e",
+            "on run argv",
+            "-e",
+            "display notification (item 1 of argv) with title \"Cliply 表情包\"",
+            "-e",
+            "end run",
+            "--",
+            message,
+        ])
+        .spawn();
 }
 
 pub fn save_png_dialog(default_name: &str) -> Option<String> {

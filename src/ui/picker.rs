@@ -243,7 +243,7 @@ impl PickerState {
                 if let Some(id) = self.selected_id() {
                     action = PickerAction::TogglePin { id };
                 }
-            } else if has_sc(Shortcut::command('e')) {
+            } else if cfg!(target_os = "macos") && has_sc(Shortcut::command('e')) {
                 if let Some(item) = self.items.get(self.selected_index) {
                     if item.kind == ItemKind::Image {
                         action = PickerAction::SaveAsSticker { id: item.id };

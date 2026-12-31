@@ -133,13 +133,7 @@ fn run_add_sticker_cli(rest: &[String]) -> Result<(), String> {
         } else {
             "未能导入所选文件（仅支持常见图片/GIF）".to_string()
         };
-        let script = format!(
-            "display notification \"{}\" with title \"Cliply 表情包\"",
-            summary.replace('"', "\\\"")
-        );
-        let _ = std::process::Command::new("/usr/bin/osascript")
-            .args(["-e", &script])
-            .spawn();
+        crate::platform::show_sticker_notification(&summary);
     }
 
     Ok(())

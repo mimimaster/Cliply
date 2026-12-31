@@ -1,14 +1,15 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use cpui::raw_window_handle::HasWindowHandle;
-use cpui::{Bitmap, Key, Shortcut, Style, Ui};
+use cpui::{Color, Key, Shortcut, Style, Ui};
 use cpui_icons::IconName;
 
 use crate::contracts::{PanelStyle, ThemeMode, MAX_WINDOW_OPACITY, MIN_WINDOW_OPACITY};
-use crate::media::decode_png_to_bitmap_bounded;
+use crate::media::{decode_png_to_bitmap_bounded, BoundedBitmapCache};
 use crate::platform;
 use crate::storage::stickers::{
-    StickerFormat, StickerItem, StickerPack, StickerPackFilter, StickerPage, StickerStore,
+    sticker_thumb_cache_key, StickerFormat, StickerItem, StickerPack, StickerPackFilter,
+    StickerPage, StickerStore,
 };
 use crate::ui::theme::{palette_for_style, InkPalette};
 
@@ -33,7 +34,6 @@ pub struct StickerPickerState {
     pub page_data: StickerPage,
     pub page_index: usize,
     pub selected_index: usize,
-    pub thumbs: HashMap<i64, Bitmap>,
     pub failed_thumbs: HashSet<i64>,
     pub configured: bool,
     pub was_focused_once: bool,
@@ -58,7 +58,6 @@ impl StickerPickerState {
             page_data: StickerPage::default(),
             page_index: 0,
             selected_index: 0,
-            thumbs: HashMap::new(),
             failed_thumbs: HashSet::new(),
             configured: false,
             was_focused_once: false,
@@ -68,7 +67,7 @@ impl StickerPickerState {
         }
     }
 
-    pub fn reload(&mut self, store: &StickerStore) {
+    pub fn reload(&mut self, store: &StickerStore, thumbs: &mut BoundedBitmapCache) {
         self.packs = store.list_packs().unwrap_or_default();
         if let StickerPackFilter::Pack(pid) = self.filter {
             if !self.packs.iter().any(|p| p.id == pid) {
@@ -83,7 +82,7 @@ impl StickerPickerState {
                 if self.selected_index >= self.page_data.items.len() {
                     self.selected_index = self.page_data.items.len().saturating_sub(1);
                 }
-                self.preload_current_page_thumbs(store);
+                self.preload_current_page_thumbs(store, thumbs);
             }
             Err(err) => {
                 self.status_hint = Some(err);
@@ -92,12 +91,16 @@ impl StickerPickerState {
         self.last_query = self.query.clone();
     }
 
-    fn preload_current_page_thumbs(&mut self, store: &StickerStore) {
-        // Retain only bitmaps on the active page so RAM stays minimal (~1–2 MB max while open).
-        let keep: HashSet<i64> = self.page_data.items.iter().map(|i| i.id).collect();
-        self.thumbs.retain(|id, _| keep.contains(id));
+    fn preload_current_page_thumbs(
+        &mut self,
+        store: &StickerStore,
+        thumbs: &mut BoundedBitmapCache,
+    ) {
+        // Share the global 2 MiB BoundedBitmapCache across history & stickers via disjoint negative keys.
+        let gen = thumbs.generation();
         for item in &self.page_data.items {
-            if self.thumbs.contains_key(&item.id) || self.failed_thumbs.contains(&item.id) {
+            let key = sticker_thumb_cache_key(item.id);
+            if thumbs.get(key).is_some() || self.failed_thumbs.contains(&item.id) {
                 continue;
             }
             match store
@@ -105,7 +108,7 @@ impl StickerPickerState {
                 .and_then(|bytes| decode_png_to_bitmap_bounded(&bytes))
             {
                 Ok(bmp) => {
-                    self.thumbs.insert(item.id, bmp);
+                    thumbs.insert_if_current(gen, key, bmp);
                 }
                 Err(_) => {
                     self.failed_thumbs.insert(item.id);
@@ -124,7 +127,12 @@ impl StickerPickerState {
         tabs
     }
 
-    fn cycle_tab(&mut self, forward: bool, store: &StickerStore) {
+    fn cycle_tab(
+        &mut self,
+        forward: bool,
+        store: &StickerStore,
+        thumbs: &mut BoundedBitmapCache,
+    ) {
         let tabs = self.tab_filters();
         if tabs.is_empty() {
             return;
@@ -141,7 +149,7 @@ impl StickerPickerState {
         self.filter = tabs[next].0;
         self.page_index = 0;
         self.selected_index = 0;
-        self.reload(store);
+        self.reload(store, thumbs);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -149,6 +157,7 @@ impl StickerPickerState {
         &mut self,
         ui: &mut Ui<'_>,
         store: &StickerStore,
+        thumbs: &mut BoundedBitmapCache,
         panel_style: PanelStyle,
         theme_mode: ThemeMode,
         window_opacity: u8,
@@ -159,6 +168,13 @@ impl StickerPickerState {
         let is_glass = panel_style == PanelStyle::LiquidGlass;
         let opacity =
             f32::from(window_opacity.clamp(MIN_WINDOW_OPACITY, MAX_WINDOW_OPACITY)) / 100.0;
+        let is_translucent = is_glass || window_opacity < MAX_WINDOW_OPACITY;
+        let panel_bg = if panel_style == PanelStyle::Inkstone && window_opacity < MAX_WINDOW_OPACITY
+        {
+            p_ink_panel_bg(ui.theme().is_dark(), opacity)
+        } else {
+            palette_for_style(ui.theme().is_dark(), panel_style, opacity).s1
+        };
         if let Ok(handle) = ui.window_handle() {
             if !self.configured {
                 platform::configure_picker_window(handle.as_raw(), is_glass, opacity, theme_mode);
@@ -196,9 +212,9 @@ impl StickerPickerState {
             if ui.take_key(Key::Escape) {
                 return StickerPickerAction::Close;
             } else if has_sc(Shortcut::new(Key::Tab).ctrl().shift()) {
-                self.cycle_tab(false, store);
+                self.cycle_tab(false, store, thumbs);
             } else if has_sc(Shortcut::new(Key::Tab).ctrl()) {
-                self.cycle_tab(true, store);
+                self.cycle_tab(true, store, thumbs);
             } else if ui.take_key(Key::PageUp) {
                 if self.page_index > 0 {
                     self.page_index -= 1;
@@ -250,7 +266,7 @@ impl StickerPickerState {
         }
 
         if need_reload {
-            self.reload(store);
+            self.reload(store, thumbs);
         }
 
         let items_snapshot: Vec<StickerItem> = self.page_data.items.clone();
@@ -264,6 +280,8 @@ impl StickerPickerState {
         let mut switch_filter: Option<StickerPackFilter> = None;
         let mut next_page: Option<usize> = None;
 
+        let inner_bg = panel_bg;
+
         ui.column()
             .style(
                 Style::column()
@@ -271,7 +289,7 @@ impl StickerPickerState {
                     .p(12.0)
                     .gap(8.0)
                     .bg(p.s2)
-                    .rounded(12.0),
+                    .rounded(if is_translucent { 14.0 } else { 12.0 }),
             )
             .children(|ui| {
                 // 1. Top search bar + manage button
@@ -306,7 +324,7 @@ impl StickerPickerState {
                             .fill()
                             .p(6.0)
                             .gap(6.0)
-                            .bg(p.s1)
+                            .bg(inner_bg)
                             .rounded(10.0),
                     )
                     .children(|ui| {
@@ -328,7 +346,7 @@ impl StickerPickerState {
                                     } else if !self.query.trim().is_empty() {
                                         "没有找到匹配的表情"
                                     } else {
-                                        "暂无表情 · 网页右键图片或按 ⌘⇧S 秒收剪贴板图片"
+                                        "暂无表情 · 可在网页右键收藏或点击右上角「管理」导入"
                                     };
                                     ui.text(empty_msg).text_sm().text_color(p.t3);
                                 });
@@ -347,8 +365,14 @@ impl StickerPickerState {
                                                 break;
                                             };
                                             let is_sel = idx == selected_idx;
-                                            let bmp = self.thumbs.get(&item.id).cloned();
-                                            let tile_bg = if is_sel { p.zhu_wash } else { p.s2 };
+                                            let bmp = thumbs.get(sticker_thumb_cache_key(item.id));
+                                            let tile_bg = if is_sel {
+                                                p.zhu_wash
+                                            } else if is_translucent {
+                                                Color::hex(0x000000).alpha(0.0)
+                                            } else {
+                                                p.s2
+                                            };
                                             let hover_bg =
                                                 if is_sel { p.zhu_wash } else { p.hover_wash };
                                             let (_, resp) = ui
@@ -460,7 +484,15 @@ impl StickerPickerState {
                     });
 
                 // 4. Bottom IM-style Pack Tabs strip
-                render_pack_tabs(ui, p, &tabs, self.filter, &mut switch_filter);
+                render_pack_tabs(
+                    ui,
+                    p,
+                    inner_bg,
+                    is_translucent,
+                    &tabs,
+                    self.filter,
+                    &mut switch_filter,
+                );
             });
 
         if let Some(id) = clicked_sticker {
@@ -473,24 +505,30 @@ impl StickerPickerState {
             self.filter = f;
             self.page_index = 0;
             self.selected_index = 0;
-            self.reload(store);
+            self.reload(store, thumbs);
         } else if let Some(pg) = next_page {
             self.page_index = pg;
             self.selected_index = 0;
-            self.reload(store);
+            self.reload(store, thumbs);
         } else if self.query != self.last_query {
             self.page_index = 0;
             self.selected_index = 0;
-            self.reload(store);
+            self.reload(store, thumbs);
         }
 
         action
     }
 }
 
+fn p_ink_panel_bg(is_dark: bool, opacity: f32) -> Color {
+    palette_for_style(is_dark, PanelStyle::Inkstone, opacity).hover_wash
+}
+
 fn render_pack_tabs(
     ui: &mut Ui<'_>,
     p: InkPalette,
+    strip_bg: Color,
+    is_translucent: bool,
     tabs: &[(StickerPackFilter, String)],
     current: StickerPackFilter,
     out_switch: &mut Option<StickerPackFilter>,
@@ -502,13 +540,19 @@ fn render_pack_tabs(
                 .items_center()
                 .gap(4.0)
                 .p(4.0)
-                .bg(p.s1)
+                .bg(strip_bg)
                 .rounded(8.0),
         )
         .children(|ui| {
             for (filter, name) in tabs.iter().take(7) {
                 let active = *filter == current;
-                let bg = if active { p.zhu_wash } else { p.s1 };
+                let bg = if active {
+                    p.zhu_wash
+                } else if is_translucent {
+                    Color::hex(0x000000).alpha(0.0)
+                } else {
+                    strip_bg
+                };
                 let hover_bg = if active { p.zhu_wash } else { p.hover_wash };
                 let (_, resp) = ui
                     .row()

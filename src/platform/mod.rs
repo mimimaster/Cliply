@@ -677,6 +677,13 @@ pub fn convert_video_to_gif(
     }
 }
 
+pub fn show_sticker_notification(message: &str) {
+    #[cfg(target_os = "macos")]
+    macos::show_sticker_notification(message);
+    #[cfg(not(target_os = "macos"))]
+    let _ = message;
+}
+
 /// Opens an external HTTPS or localhost OAuth URL in the user's default browser.
 pub fn open_url(url: &str) -> Result<(), String> {
     if !(url.starts_with("https://") || url.starts_with("http://127.0.0.1:")) {

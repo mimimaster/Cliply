@@ -1,5 +1,6 @@
+use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -8,11 +9,42 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::contracts::{now_ms, THUMB_MAX_PX};
+use crate::media::BitmapCacheKey;
 use crate::platform;
 use crate::storage::blobs::ensure_private_dir;
 
 pub const DEFAULT_STICKER_PACK_NAME: &str = "默认表情";
 pub const MAX_STICKER_BYTES: usize = 20 * 1024 * 1024;
+
+/// Returns the shared `BoundedBitmapCache` key for a sticker thumbnail.
+/// Negative IDs are strictly disjoint from SQLite `items.id >= 1`, allowing history and
+/// sticker thumbnails to share the single 2 MiB global bitmap budget without collisions.
+pub fn sticker_thumb_cache_key(sticker_id: i64) -> BitmapCacheKey {
+    (-sticker_id, THUMB_MAX_PX)
+}
+
+/// Reads a local sticker image/video file strictly bounded to `MAX_STICKER_BYTES`,
+/// checking file metadata BEFORE opening/reading so multi-GB files never enter RAM.
+pub fn read_bounded_sticker_file(path: &Path) -> Result<Vec<u8>, String> {
+    let meta =
+        fs::metadata(path).map_err(|e| format!("读取图片文件 {} 失败: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err("只能导入图片文件".to_string());
+    }
+    if meta.len() == 0 || meta.len() as usize > MAX_STICKER_BYTES {
+        return Err("图片体积无效或超过 20 MB 上限".to_string());
+    }
+    let file =
+        fs::File::open(path).map_err(|e| format!("读取图片内容 {} 失败: {e}", path.display()))?;
+    let mut raw = Vec::with_capacity((meta.len() as usize).min(MAX_STICKER_BYTES));
+    file.take(MAX_STICKER_BYTES as u64 + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("读取图片内容 {} 失败: {e}", path.display()))?;
+    if raw.is_empty() || raw.len() > MAX_STICKER_BYTES {
+        return Err("图片体积无效或超过 20 MB 上限".to_string());
+    }
+    Ok(raw)
+}
 const GIF87A_MAGIC: &[u8; 6] = b"GIF87a";
 const GIF89A_MAGIC: &[u8; 6] = b"GIF89a";
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
@@ -161,7 +193,9 @@ impl StickerStore {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
-             PRAGMA busy_timeout = 3000;",
+             PRAGMA busy_timeout = 3000;
+             PRAGMA cache_size = -1024;
+             PRAGMA journal_size_limit = 4194304;",
         )
         .map_err(|e| format!("配置表情包数据库失败: {e}"))?;
         conn.execute_batch(STICKER_SCHEMA)
@@ -184,6 +218,10 @@ impl StickerStore {
             )
             .map_err(|e| format!("初始化默认表情分组失败: {e}"))?;
         }
+
+        // Self-heal leftover crash temp files and unreferenced blob/thumb files on startup.
+        cleanup_dir_files(&tmp_dir);
+        gc_orphan_sticker_files(&conn, &blobs_dir, &thumbs_dir);
 
         Ok(Self {
             inner: Arc::new(Mutex::new(StickerInner {
@@ -384,16 +422,7 @@ impl StickerStore {
         pack_id: Option<i64>,
         label: Option<&str>,
     ) -> Result<StickerImportResult, String> {
-        let meta =
-            fs::metadata(path).map_err(|e| format!("读取图片文件 {} 失败: {e}", path.display()))?;
-        if !meta.is_file() {
-            return Err("只能导入图片文件".to_string());
-        }
-        if meta.len() == 0 || meta.len() as usize > MAX_STICKER_BYTES {
-            return Err("图片体积无效或超过 20 MB 上限".to_string());
-        }
-        let raw =
-            fs::read(path).map_err(|e| format!("读取图片内容 {} 失败: {e}", path.display()))?;
+        let raw = read_bounded_sticker_file(path)?;
         let fallback_label = path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -710,6 +739,11 @@ impl StickerStore {
         fs::read(&p).map_err(|e| format!("读取表情缩略图失败: {e}"))
     }
 
+    pub fn shrink_memory(&self) {
+        let g = self.lock_inner();
+        let _ = g.conn.execute_batch("PRAGMA shrink_memory;");
+    }
+
     pub fn total_count(&self) -> usize {
         let g = self.lock_inner();
         g.conn
@@ -844,4 +878,49 @@ fn write_atomic(tmp_dir: &Path, dest: &Path, bytes: &[u8]) -> Result<(), String>
         let _ = fs::remove_file(&tmp_path);
         format!("保存表情文件失败: {e}")
     })
+}
+
+fn cleanup_dir_files(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn gc_orphan_sticker_files(conn: &Connection, blobs_dir: &Path, thumbs_dir: &Path) {
+    let mut live_blobs: HashSet<String> = HashSet::new();
+    let mut live_thumbs: HashSet<String> = HashSet::new();
+    let Ok(mut stmt) = conn.prepare("SELECT blob_rel, thumb_rel FROM stickers") else {
+        return;
+    };
+    let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+    else {
+        return;
+    };
+    for row in rows.flatten() {
+        live_blobs.insert(row.0);
+        live_thumbs.insert(row.1);
+    }
+    for (dir, live) in [(blobs_dir, &live_blobs), (thumbs_dir, &live_thumbs)] {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !live.contains(name) {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
 }

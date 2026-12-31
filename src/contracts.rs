@@ -309,7 +309,8 @@ impl Default for AppSettings {
             picker_shortcut: "mod-shift-v".to_string(),
             manager_shortcut: "mod-alt-v".to_string(),
             sticker_shortcut: "mod-shift-e".to_string(),
-            quick_save_sticker_shortcut: "mod-shift-s".to_string(),
+            // Unbound by default so Cliply never hijacks system/app `Cmd+Shift+S` (Save As).
+            quick_save_sticker_shortcut: String::new(),
             tray_click: TrayClickAction::Picker,
             panel_style: PanelStyle::Inkstone,
             theme_mode: ThemeMode::System,
@@ -373,9 +374,7 @@ impl AppSettings {
         if self.sticker_shortcut.trim().is_empty() {
             self.sticker_shortcut = "mod-shift-e".to_string();
         }
-        if self.quick_save_sticker_shortcut.trim().is_empty() {
-            self.quick_save_sticker_shortcut = "mod-shift-s".to_string();
-        }
+        self.quick_save_sticker_shortcut = self.quick_save_sticker_shortcut.trim().to_string();
         if let Some(ref f) = self.custom_font {
             let trimmed = f.trim();
             if trimmed.is_empty()
@@ -808,5 +807,43 @@ mod tests {
         glass.window_opacity = 200;
         glass.sanitize();
         assert_eq!(glass.window_opacity, MAX_WINDOW_OPACITY);
+    }
+
+    #[test]
+    fn opacity_and_quick_save_shortcut_invariants_hold_over_all_inputs() {
+        // Default quick-save sticker shortcut must stay unbound so system Cmd+Shift+S is never hijacked.
+        let mut defaults = AppSettings::default();
+        assert!(defaults.quick_save_sticker_shortcut.is_empty());
+        defaults.quick_save_sticker_shortcut = "   ".to_string();
+        defaults.sanitize();
+        assert!(defaults.quick_save_sticker_shortcut.is_empty());
+
+        // Exhaustive domain check over all u8 opacity values (0..=255) for both styles.
+        let mut prev_factor = 0.0f32;
+        for raw in 0u8..=255 {
+            let mut ink = AppSettings {
+                panel_style: PanelStyle::Inkstone,
+                window_opacity: raw,
+                ..Default::default()
+            };
+            let factor = ink.opacity_factor();
+            assert!((0.30..=1.0).contains(&factor));
+            assert!(factor + f32::EPSILON >= prev_factor);
+            prev_factor = factor;
+
+            ink.sanitize();
+            assert!((MIN_WINDOW_OPACITY..=MAX_WINDOW_OPACITY).contains(&ink.window_opacity));
+            assert_eq!(
+                ink.uses_transparent_window(),
+                ink.window_opacity < MAX_WINDOW_OPACITY
+            );
+
+            let glass = AppSettings {
+                panel_style: PanelStyle::LiquidGlass,
+                window_opacity: raw,
+                ..Default::default()
+            };
+            assert!(glass.uses_transparent_window());
+        }
     }
 }

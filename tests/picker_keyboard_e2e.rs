@@ -1,12 +1,15 @@
 use cliply::contracts::{
     AppSettings, FilterKind, ItemKind, ItemSummary, PanelStyle, StorageStats, SyncRuntimeSnapshot,
-    ThemeMode, DEFAULT_WINDOW_OPACITY,
+    ThemeMode, DEFAULT_WINDOW_OPACITY, IMAGE_MEMORY_CACHE_BUDGET_BYTES,
 };
 use cliply::media::BoundedBitmapCache;
 use cliply::storage::stickers::StickerStore;
 use cliply::ui::manager::{ManagerAction, ManagerState, ManagerTab, MANAGER_HEIGHT, MANAGER_WIDTH};
 use cliply::ui::picker::{
     PickerAction, PickerState, PickerViewContext, PICKER_HEIGHT, PICKER_WIDTH,
+};
+use cliply::ui::sticker_picker::{
+    StickerPickerState, STICKER_PICKER_HEIGHT, STICKER_PICKER_WIDTH,
 };
 use cliply::update::UpdateCheckState;
 use cpui::{App, Context, Key, Offscreen, Shortcut, Theme, TitleBarInsets, Ui};
@@ -271,7 +274,7 @@ fn picker_respects_disabled_image_preview() {
 struct ManagerHarness {
     manager: ManagerState,
     thumbs: BoundedBitmapCache,
-    stickers: StickerStore,
+    stickers: Option<StickerStore>,
     actions: Vec<ManagerAction>,
 }
 
@@ -279,7 +282,7 @@ impl App for ManagerHarness {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         let act = self
             .manager
-            .ui(ui, &mut self.thumbs, &self.stickers, true, None);
+            .ui(ui, &mut self.thumbs, self.stickers.as_ref(), true, None);
         if !matches!(act, ManagerAction::None) {
             self.actions.push(act);
         }
@@ -324,7 +327,7 @@ fn manager_sidebar_toggle_survives_thumb_requests_and_opacity_slider_commits() {
     let mut app = ManagerHarness {
         manager,
         thumbs: BoundedBitmapCache::default(),
-        stickers,
+        stickers: Some(stickers),
         actions: Vec::new(),
     };
     ctx.frame(&mut target, &mut app);
@@ -430,5 +433,55 @@ fn manager_sidebar_toggle_survives_thumb_requests_and_opacity_slider_commits() {
     picker_app.panel_style = PanelStyle::Inkstone;
     picker_app.window_opacity = 70;
     picker_ctx.frame(&mut picker_target, &mut picker_app);
+
+    // Exercise lazy None sticker fallback in ManagerState without panicking.
+    let owned_stickers = app.stickers.take().unwrap();
+    app.manager.tab = ManagerTab::Stickers;
+    ctx.frame(&mut target, &mut app);
+
+    // Exercise StickerPickerState across Inkstone translucent & LiquidGlass using shared 2 MiB cache.
+    struct StickerHarness {
+        picker: StickerPickerState,
+        stickers: StickerStore,
+        thumbs: BoundedBitmapCache,
+        style: PanelStyle,
+        opacity: u8,
+        esc_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl App for StickerHarness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let _ = self.picker.ui(
+                ui,
+                &self.stickers,
+                &mut self.thumbs,
+                self.style,
+                ThemeMode::System,
+                self.opacity,
+                true,
+                &self.esc_flag,
+                None,
+            );
+        }
+    }
+    let mut sp_target =
+        Offscreen::new(STICKER_PICKER_WIDTH as f32, STICKER_PICKER_HEIGHT as f32, 1.0).unwrap();
+    let mut sp_ctx = Context::new(Theme::dark());
+    let mut sp_thumbs = BoundedBitmapCache::default();
+    let mut sp_state = StickerPickerState::new();
+    sp_state.reload(&owned_stickers, &mut sp_thumbs);
+    let mut sp_app = StickerHarness {
+        picker: sp_state,
+        stickers: owned_stickers,
+        thumbs: sp_thumbs,
+        style: PanelStyle::Inkstone,
+        opacity: 65,
+        esc_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    };
+    sp_ctx.frame(&mut sp_target, &mut sp_app);
+    sp_app.style = PanelStyle::LiquidGlass;
+    sp_app.opacity = 60;
+    sp_ctx.frame(&mut sp_target, &mut sp_app);
+    assert!(sp_app.thumbs.used_bytes() <= IMAGE_MEMORY_CACHE_BUDGET_BYTES);
+
     let _ = std::fs::remove_dir_all(&tmp_stickers);
 }
