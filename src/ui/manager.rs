@@ -12,6 +12,7 @@ use crate::contracts::{
 };
 use crate::media::{decode_png_to_bitmap_bounded, BoundedBitmapCache};
 use crate::platform;
+use crate::storage::exchange::ImportPreview;
 use crate::storage::stickers::{
     sticker_thumb_cache_key, StickerFormat, StickerPack, StickerPackFilter, StickerPage,
     StickerStore,
@@ -51,7 +52,7 @@ pub enum ManagerTab {
 impl ManagerTab {
     pub fn title_zh(self) -> &'static str {
         match self {
-            Self::History => "历史与置顶",
+            Self::History => "历史与收藏",
             Self::Stickers => "表情包",
             Self::Storage => "存储与清理",
             Self::Settings => "设置",
@@ -78,6 +79,11 @@ pub enum ManagerAction {
     ClearScope { scope: ClearScope },
     PurgeThumbs,
     OpenDataDir,
+    PreviewExchangeImport(PathBuf),
+    ConfirmExchangeImport(PathBuf),
+    ExportExchange { path: PathBuf, include_images: bool },
+    SaveExchangeTemplate(PathBuf),
+    CompleteOnboarding,
     UpdateSettings(Box<AppSettings>),
     PreviewOpacity(u8),
     ToggleSidebar,
@@ -121,6 +127,10 @@ pub struct ManagerState {
     pub new_uti: String,
     pub pending_clear_scope: Option<ClearScope>,
     pub pending_eviction_preview: Option<usize>,
+    pub pending_import_preview: Option<ImportPreview>,
+    pub export_include_images: bool,
+    pub onboarding_mode: bool,
+    pub onboarding_step: u8,
     pub recording_shortcut: Option<RecordingShortcut>,
     pub opacity_dragging: bool,
     pub configured: bool,
@@ -146,6 +156,8 @@ pub struct ManagerState {
     pub rename_pack_draft: String,
     pub sticker_total_count: usize,
     pub sticker_loaded: bool,
+    pub sticker_failed_thumbs: HashSet<i64>,
+    pub sticker_thumbs_gen: u64,
 }
 
 impl ManagerState {
@@ -156,6 +168,7 @@ impl ManagerState {
         sync_status: SyncRuntimeSnapshot,
         update_state: UpdateCheckState,
     ) -> Self {
+        let onboarding_mode = !settings.onboarding_completed;
         Self {
             tab: ManagerTab::History,
             query: String::new(),
@@ -178,6 +191,10 @@ impl ManagerState {
             new_uti: String::new(),
             pending_clear_scope: None,
             pending_eviction_preview: None,
+            pending_import_preview: None,
+            export_include_images: true,
+            onboarding_mode,
+            onboarding_step: 0,
             recording_shortcut: None,
             opacity_dragging: false,
             configured: false,
@@ -202,6 +219,37 @@ impl ManagerState {
             rename_pack_draft: String::new(),
             sticker_total_count: 0,
             sticker_loaded: false,
+            sticker_failed_thumbs: HashSet::new(),
+            sticker_thumbs_gen: 0,
+        }
+    }
+
+    fn ensure_sticker_page_thumbs(
+        &mut self,
+        stickers: &StickerStore,
+        thumbs: &mut BoundedBitmapCache,
+    ) {
+        let gen = thumbs.generation();
+        if self.sticker_thumbs_gen != gen {
+            self.sticker_failed_thumbs.clear();
+            self.sticker_thumbs_gen = gen;
+        }
+        for item in &self.sticker_page.items {
+            let key = sticker_thumb_cache_key(item.id);
+            if thumbs.get(key).is_some() || self.sticker_failed_thumbs.contains(&item.id) {
+                continue;
+            }
+            match stickers
+                .read_thumb_bytes(&item.thumb_rel)
+                .and_then(|b| decode_png_to_bitmap_bounded(&b))
+            {
+                Ok(bmp) => {
+                    thumbs.insert_if_current(gen, key, bmp);
+                }
+                Err(_) => {
+                    self.sticker_failed_thumbs.insert(item.id);
+                }
+            }
         }
     }
 
@@ -234,18 +282,8 @@ impl ManagerState {
         ) {
             self.sticker_page_idx = page.page;
             self.sticker_page = page;
-            let gen = thumbs.generation();
-            for item in &self.sticker_page.items {
-                let key = sticker_thumb_cache_key(item.id);
-                if thumbs.get(key).is_none() {
-                    if let Ok(bmp) = stickers
-                        .read_thumb_bytes(&item.thumb_rel)
-                        .and_then(|b| decode_png_to_bitmap_bounded(&b))
-                    {
-                        thumbs.insert_if_current(gen, key, bmp);
-                    }
-                }
-            }
+            self.sticker_failed_thumbs.clear();
+            self.ensure_sticker_page_thumbs(stickers, thumbs);
             if let Some(sel_id) = self.sticker_selected_id {
                 if let Some(found) = self.sticker_page.items.iter().find(|i| i.id == sel_id) {
                     self.sticker_label_draft = found.label.clone();
@@ -399,37 +437,41 @@ impl ManagerState {
                         self.toast_message = Some("不支持该按键组合，请换一个".to_string());
                     }
                 }
-            } else if ui.shortcut_pressed(Shortcut::command('1')) {
+            } else if !self.onboarding_mode && ui.shortcut_pressed(Shortcut::command('1')) {
                 self.tab = ManagerTab::History;
-            } else if ui.shortcut_pressed(Shortcut::command('2')) {
+            } else if !self.onboarding_mode && ui.shortcut_pressed(Shortcut::command('2')) {
                 self.tab = if cfg!(target_os = "macos") {
                     ManagerTab::Stickers
                 } else {
                     ManagerTab::Storage
                 };
-            } else if ui.shortcut_pressed(Shortcut::command('3')) {
+            } else if !self.onboarding_mode && ui.shortcut_pressed(Shortcut::command('3')) {
                 self.tab = if cfg!(target_os = "macos") {
                     ManagerTab::Storage
                 } else {
                     ManagerTab::Settings
                 };
-            } else if ui.shortcut_pressed(Shortcut::command('4')) {
+            } else if !self.onboarding_mode && ui.shortcut_pressed(Shortcut::command('4')) {
                 self.tab = if cfg!(target_os = "macos") {
                     ManagerTab::Settings
                 } else {
                     ManagerTab::Privacy
                 };
-            } else if ui.shortcut_pressed(Shortcut::command('5')) {
+            } else if !self.onboarding_mode && ui.shortcut_pressed(Shortcut::command('5')) {
                 self.tab = if cfg!(target_os = "macos") {
                     ManagerTab::Privacy
                 } else {
                     ManagerTab::Sync
                 };
-            } else if cfg!(target_os = "macos") && ui.shortcut_pressed(Shortcut::command('6')) {
+            } else if !self.onboarding_mode
+                && cfg!(target_os = "macos")
+                && ui.shortcut_pressed(Shortcut::command('6'))
+            {
                 self.tab = ManagerTab::Sync;
             } else if ui.key_pressed(Key::Escape) {
                 self.pending_clear_scope = None;
                 self.pending_clear_cloud_confirm = false;
+                self.pending_import_preview = None;
                 self.sticker_batch_delete_confirm = false;
                 if self.tab == ManagerTab::Stickers && self.sticker_batch_mode {
                     self.sticker_batch_mode = false;
@@ -457,6 +499,22 @@ impl ManagerState {
         } else {
             0.0
         };
+        if self.onboarding_mode {
+            let onboard_action = self.render_onboarding(
+                ui,
+                p,
+                ax_trusted,
+                bar.left,
+                bar.right,
+                top_bar_h,
+                top_bar_pad_b,
+            );
+            return if matches!(action, ManagerAction::None) {
+                onboard_action
+            } else {
+                action
+            };
+        }
         let collapsed = self.settings_draft.sidebar_collapsed;
         let (win_w, _) = ui.window_size();
         let content_w = if collapsed {
@@ -529,7 +587,7 @@ impl ManagerState {
                                     &mut self.tab,
                                     ManagerTab::History,
                                     IconName::Clock,
-                                    "历史与置顶",
+                                    "历史与收藏",
                                     "⌘1",
                                     None,
                                 );
@@ -917,7 +975,7 @@ impl ManagerState {
                                                 .button("5分")
                                                 .ghost()
                                                 .small()
-                                                .tooltip("清理近 5 分钟非置顶")
+                                                .tooltip("清理近 5 分钟非收藏")
                                                 .clicked()
                                             {
                                                 self.pending_clear_scope =
@@ -927,7 +985,7 @@ impl ManagerState {
                                                 .button("15分")
                                                 .ghost()
                                                 .small()
-                                                .tooltip("清理近 15 分钟非置顶")
+                                                .tooltip("清理近 15 分钟非收藏")
                                                 .clicked()
                                             {
                                                 self.pending_clear_scope =
@@ -937,7 +995,7 @@ impl ManagerState {
                                                 .button("清空")
                                                 .ghost()
                                                 .small()
-                                                .tooltip("清空全部非置顶")
+                                                .tooltip("清空全部非收藏")
                                                 .clicked()
                                             {
                                                 self.pending_clear_scope =
@@ -1032,7 +1090,7 @@ impl ManagerState {
                                                 .truncate();
                                         });
                                     if item.pinned {
-                                        ui.icon(IconName::Pin).size(12.0).text_color(p.zhu);
+                                        ui.icon(IconName::Star).size(12.0).text_color(p.zhu);
                                     }
                                 });
                             if resp.clicked() {
@@ -1088,25 +1146,10 @@ impl ManagerState {
                             if let (Some(w), Some(h)) = (s.width, s.height) {
                                 ui.text(format!("{w} × {h} px")).text_sm().text_color(p.t3);
                             }
-                            if self.settings_draft.show_image_preview {
-                                if let Some(ref bmp) = self.preview_bitmap {
-                                    ui.image(bmp).size(detail_preview_sz, detail_preview_sz);
-                                } else {
-                                    ui.text("正在加载预览…").text_sm().text_color(p.t3);
-                                }
+                            if let Some(ref bmp) = self.preview_bitmap {
+                                ui.image(bmp).size(detail_preview_sz, detail_preview_sz);
                             } else {
-                                ui.column()
-                                    .style(
-                                        Style::column()
-                                            .fill()
-                                            .items_center()
-                                            .justify_center()
-                                            .gap(8.0),
-                                    )
-                                    .children(|ui| {
-                                        ui.icon(IconName::EyeOff).size(26.0).text_color(p.t3);
-                                        ui.text("图片预览已关闭").text_sm().text_color(p.t3);
-                                    });
+                                ui.text("正在加载预览…").text_sm().text_color(p.t3);
                             }
                         }
                         ItemKind::File => {
@@ -1154,88 +1197,105 @@ impl ManagerState {
                         }
                     });
 
-                // Bottom action strip
+                // Bottom action strip (responsive wrap: left primary/utility actions, right destructive actions)
                 ui.row()
-                    .style(Style::row().w_fill().items_center().gap(8.0))
+                    .style(
+                        Style::row()
+                            .w_fill()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_x(8.0)
+                            .gap_y(6.0),
+                    )
                     .children(|ui| {
-                        if ui
-                            .button("复制")
-                            .icon(IconName::Copy)
-                            .primary()
-                            .small()
-                            .clicked()
-                        {
-                            action = ManagerAction::Copy {
-                                id: s.id,
-                                plain_only: false,
-                            };
-                        }
-                        if matches!(s.kind, ItemKind::Text | ItemKind::Link)
-                            && ui.button("纯文本复制").small().clicked()
-                        {
-                            action = ManagerAction::Copy {
-                                id: s.id,
-                                plain_only: true,
-                            };
-                        }
-                        let pin_text = if s.pinned { "取消置顶" } else { "置顶" };
-                        let pin_icon = if s.pinned {
-                            IconName::PinOff
-                        } else {
-                            IconName::Pin
-                        };
-                        if ui.button(pin_text).icon(pin_icon).ghost().small().clicked() {
-                            action = ManagerAction::TogglePin { id: s.id };
-                        }
-                        #[cfg(target_os = "macos")]
-                        if s.kind == ItemKind::Image
-                            && ui
-                                .button("存为表情")
-                                .icon(IconName::Smile)
-                                .ghost()
-                                .small()
-                                .tooltip("加入本地表情包库")
-                                .clicked()
-                        {
-                            action = ManagerAction::SaveHistoryImageAsSticker { id: s.id };
-                        }
-                        if s.kind == ItemKind::Image
-                            && ui
-                                .button("另存为…")
-                                .icon(IconName::Save)
-                                .ghost()
-                                .small()
-                                .clicked()
-                        {
-                            action = ManagerAction::SaveImage { id: s.id };
-                        }
-                        ui.spacer();
-                        if s.pinned
-                            && self.settings_draft.sync.provider.is_enabled()
-                            && !self.settings_draft.sync.paused
-                            && self.sync_status.connected
-                            && !self.sync_status.needs_password_unlock
-                            && matches!(s.kind, ItemKind::Text | ItemKind::Link)
-                            && ui
-                                .button("全端删除")
-                                .icon(IconName::Cloud)
-                                .ghost()
-                                .small()
-                                .tooltip("从本机与所有同步设备删除该置顶记录")
-                                .clicked()
-                        {
-                            action = ManagerAction::DeleteEverywhere { id: s.id };
-                        }
-                        if ui
-                            .button("删除")
-                            .icon(IconName::Trash)
-                            .danger()
-                            .small()
-                            .tooltip("仅从本机删除")
-                            .clicked()
-                        {
-                            action = ManagerAction::Delete { id: s.id };
-                        }
+                        ui.row()
+                            .style(Style::row().flex_wrap().items_center().gap(6.0))
+                            .children(|ui| {
+                                if ui
+                                    .button("复制")
+                                    .icon(IconName::Copy)
+                                    .primary()
+                                    .small()
+                                    .clicked()
+                                {
+                                    action = ManagerAction::Copy {
+                                        id: s.id,
+                                        plain_only: false,
+                                    };
+                                }
+                                if matches!(s.kind, ItemKind::Text | ItemKind::Link)
+                                    && ui.button("纯文本复制").small().clicked()
+                                {
+                                    action = ManagerAction::Copy {
+                                        id: s.id,
+                                        plain_only: true,
+                                    };
+                                }
+                                let fav_text = if s.pinned { "取消收藏" } else { "收藏" };
+                                if ui
+                                    .button(fav_text)
+                                    .icon(IconName::Star)
+                                    .ghost()
+                                    .small()
+                                    .clicked()
+                                {
+                                    action = ManagerAction::TogglePin { id: s.id };
+                                }
+                                #[cfg(target_os = "macos")]
+                                if s.kind == ItemKind::Image
+                                    && ui
+                                        .button("存为表情")
+                                        .icon(IconName::Smile)
+                                        .ghost()
+                                        .small()
+                                        .tooltip("加入本地表情包库")
+                                        .clicked()
+                                {
+                                    action = ManagerAction::SaveHistoryImageAsSticker { id: s.id };
+                                }
+                                if s.kind == ItemKind::Image
+                                    && ui
+                                        .button("另存为…")
+                                        .icon(IconName::Save)
+                                        .ghost()
+                                        .small()
+                                        .clicked()
+                                {
+                                    action = ManagerAction::SaveImage { id: s.id };
+                                }
+                            });
+                        ui.row()
+                            .style(Style::row().flex_wrap().items_center().gap(6.0))
+                            .children(|ui| {
+                                if s.pinned
+                                    && self.settings_draft.sync.provider.is_enabled()
+                                    && !self.settings_draft.sync.paused
+                                    && self.sync_status.connected
+                                    && !self.sync_status.needs_password_unlock
+                                    && matches!(s.kind, ItemKind::Text | ItemKind::Link)
+                                    && ui
+                                        .button("全端删除")
+                                        .icon(IconName::Cloud)
+                                        .ghost()
+                                        .small()
+                                        .tooltip("从本机与所有同步设备删除该收藏记录")
+                                        .clicked()
+                                {
+                                    action = ManagerAction::DeleteEverywhere { id: s.id };
+                                }
+                                if ui
+                                    .button("删除")
+                                    .icon(IconName::Trash)
+                                    .icon_only()
+                                    .danger()
+                                    .small()
+                                    .tooltip("仅从本机删除")
+                                    .clicked()
+                                {
+                                    action = ManagerAction::Delete { id: s.id };
+                                }
+                            });
                     });
             });
 
@@ -1282,6 +1342,8 @@ impl ManagerState {
         if !self.sticker_loaded || self.sticker_page_size != desired_page_size {
             self.sticker_page_size = desired_page_size;
             self.reload_stickers(stickers, thumbs);
+        } else {
+            self.ensure_sticker_page_thumbs(stickers, thumbs);
         }
 
         let mut action = ManagerAction::None;
@@ -2059,7 +2121,21 @@ impl ManagerState {
             self.settings_draft.window_opacity,
         );
 
-        ui.column()
+        if let Some([path, ..]) = ui.file_dialog_result("import_exchange_json") {
+            action = ManagerAction::PreviewExchangeImport(path.clone());
+        }
+        if let Some([path, ..]) = ui.file_dialog_result("export_exchange_json") {
+            action = ManagerAction::ExportExchange {
+                path: path.clone(),
+                include_images: self.export_include_images,
+            };
+        }
+        if let Some([path, ..]) = ui.file_dialog_result("save_exchange_template") {
+            action = ManagerAction::SaveExchangeTemplate(path.clone());
+        }
+
+        ui.scroll()
+            .fill()
             .style(
                 Style::column()
                     .fill()
@@ -2085,7 +2161,7 @@ impl ManagerState {
                             ui,
                             p,
                             card_bg,
-                            "置顶保护",
+                            "收藏保护",
                             format!("{} 条", self.stats.pinned_items),
                         );
                         stat_tile(
@@ -2151,7 +2227,7 @@ impl ManagerState {
                         ui.row()
                             .style(Style::row().w_fill().items_center().justify_between())
                             .children(|ui| {
-                                ui.text("非置顶最大条数").text_color(p.t1);
+                                ui.text("非收藏最大条数").text_color(p.t1);
                                 let mut v = self.settings_draft.max_items;
                                 let mut item_opts: Vec<(usize, String)> = vec![
                                     (100, "100 条".to_string()),
@@ -2254,9 +2330,105 @@ impl ManagerState {
                         }
                     });
 
+                // Data import & export (cliply.exchange.v1 JSON)
+                let mut clear_import_preview = false;
+                let mut confirm_import_path: Option<PathBuf> = None;
+                ui.column()
+                    .style(
+                        Style::column()
+                            .w_fill()
+                            .p(14.0)
+                            .gap(10.0)
+                            .bg(card_bg)
+                            .rounded(10.0),
+                    )
+                    .children(|ui| {
+                        ui.text("导入与导出").font_medium().text_color(p.t2);
+                        ui.row()
+                            .style(
+                                Style::row()
+                                    .w_fill()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(10.0),
+                            )
+                            .children(|ui| {
+                                ui.row()
+                                    .style(Style::row().flex_wrap().items_center().gap(8.0))
+                                    .children(|ui| {
+                                        if ui
+                                            .button("导入数据")
+                                            .icon(IconName::Upload)
+                                            .small()
+                                            .clicked()
+                                        {
+                                            ui.show_file_dialog(
+                                                "import_exchange_json",
+                                                FileDialog::open_file()
+                                                    .title("选择 Cliply 通用数据文件")
+                                                    .filter("JSON 文件", &["json"]),
+                                            );
+                                        }
+                                        if ui
+                                            .button("导出备份")
+                                            .icon(IconName::Download)
+                                            .small()
+                                            .clicked()
+                                        {
+                                            ui.show_file_dialog(
+                                                "export_exchange_json",
+                                                FileDialog::save_file()
+                                                    .title("导出 Cliply 备份")
+                                                    .file_name("cliply-backup.json")
+                                                    .filter("JSON 文件", &["json"]),
+                                            );
+                                        }
+                                        if ui
+                                            .button("保存模板")
+                                            .icon(IconName::FileJson)
+                                            .ghost()
+                                            .small()
+                                            .clicked()
+                                        {
+                                            ui.show_file_dialog(
+                                                "save_exchange_template",
+                                                FileDialog::save_file()
+                                                    .title("保存通用导入模板")
+                                                    .file_name("cliply-template.json")
+                                                    .filter("JSON 文件", &["json"]),
+                                            );
+                                        }
+                                    });
+                                let _ = ui.switch(&mut self.export_include_images, "导出包含图片");
+                            });
+
+                        if let Some(ref preview) = self.pending_import_preview {
+                            render_import_preview_strip(
+                                ui,
+                                p,
+                                preview,
+                                &mut confirm_import_path,
+                                &mut clear_import_preview,
+                            );
+                        }
+                    });
+                if clear_import_preview {
+                    self.pending_import_preview = None;
+                } else if let Some(path) = confirm_import_path {
+                    action = ManagerAction::ConfirmExchangeImport(path);
+                }
+
                 // Maintenance actions
                 ui.row()
-                    .style(Style::row().w_fill().items_center().gap(10.0))
+                    .style(
+                        Style::row()
+                            .w_fill()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_x(10.0)
+                            .gap_y(6.0),
+                    )
                     .children(|ui| {
                         if ui
                             .button("清理缩略图缓存")
@@ -2286,6 +2458,328 @@ impl ManagerState {
                     });
             });
 
+        if !matches!(action, ManagerAction::None) {
+            return action;
+        }
+        if dirty {
+            return ManagerAction::UpdateSettings(Box::new(self.settings_draft.clone()));
+        }
+        action
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_onboarding(
+        &mut self,
+        ui: &mut Ui<'_>,
+        p: InkPalette,
+        ax_trusted: bool,
+        bar_left: f32,
+        bar_right: f32,
+        top_bar_h: f32,
+        top_bar_pad_b: f32,
+    ) -> ManagerAction {
+        let mut action = ManagerAction::None;
+        let mut dirty = false;
+        let card_bg = group_card_bg(
+            p,
+            self.settings_draft.panel_style,
+            self.settings_draft.window_opacity,
+        );
+        #[cfg(target_os = "windows")]
+        let is_translucent = self.settings_draft.uses_transparent_window();
+
+        if let Some([path, ..]) = ui.file_dialog_result("onboarding_import_json") {
+            action = ManagerAction::PreviewExchangeImport(path.clone());
+        }
+        if let Some([path, ..]) = ui.file_dialog_result("onboarding_save_template") {
+            action = ManagerAction::SaveExchangeTemplate(path.clone());
+        }
+
+        let step = self.onboarding_step.min(2);
+        let mut clear_import_preview = false;
+        let mut confirm_import_path: Option<PathBuf> = None;
+
+        ui.column()
+            .style(Style::column().fill().bg(p.s3))
+            .children(|ui| {
+                // Integrated draggable title bar
+                ui.row()
+                    .style(
+                        Style::row()
+                            .w_fill()
+                            .h(top_bar_h)
+                            .pb(top_bar_pad_b)
+                            .items_center()
+                            .justify_between()
+                            .pl(bar_left.max(16.0))
+                            .pr(bar_right.max(16.0))
+                            .bg(p.s3),
+                    )
+                    .drag_window()
+                    .children(|ui| {
+                        ui.row()
+                            .style(Style::row().items_center().gap(8.0))
+                            .children(|ui| {
+                                ui.icon(IconName::Clipboard).size(15.0).text_color(p.zhu);
+                                ui.text("Cliply").font_medium().text_color(p.t1);
+                            });
+                        ui.row()
+                            .style(Style::row().items_center().gap(6.0))
+                            .children(|ui| {
+                                ui.text(format!("{} / 3", step + 1))
+                                    .text_sm()
+                                    .text_color(p.t3);
+                                #[cfg(target_os = "windows")]
+                                if is_translucent {
+                                    render_win_caption_buttons(ui);
+                                }
+                            });
+                    });
+
+                // Centered onboarding content
+                ui.column()
+                    .style(
+                        Style::column()
+                            .fill()
+                            .items_center()
+                            .justify_center()
+                            .px(32.0)
+                            .pb(28.0),
+                    )
+                    .children(|ui| {
+                        ui.column()
+                            .style(Style::column().w(480.0).gap(16.0))
+                            .children(|ui| {
+                                let step_title = match step {
+                                    0 => "快速就绪",
+                                    1 => "基础偏好",
+                                    _ => "导入已有数据",
+                                };
+                                ui.text(step_title)
+                                    .font_semibold()
+                                    .text_color(p.t1);
+
+                                ui.column()
+                                    .style(
+                                        Style::column()
+                                            .w_fill()
+                                            .p(18.0)
+                                            .gap(12.0)
+                                            .bg(card_bg)
+                                            .rounded(12.0),
+                                    )
+                                    .children(|ui| match step {
+                                        0 => {
+                                            #[cfg(target_os = "macos")]
+                                            ui.row()
+                                                .style(
+                                                    Style::row()
+                                                        .w_fill()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap(8.0),
+                                                )
+                                                .children(|ui| {
+                                                    ui.row()
+                                                        .style(Style::row().items_center().gap(6.0))
+                                                        .children(|ui| {
+                                                            ui.icon(if ax_trusted {
+                                                                IconName::ShieldCheck
+                                                            } else {
+                                                                IconName::Lock
+                                                            })
+                                                            .size(15.0)
+                                                            .text_color(if ax_trusted {
+                                                                p.pine
+                                                            } else {
+                                                                p.zhu
+                                                            });
+                                                            ui.text(if ax_trusted {
+                                                                "辅助功能已授权"
+                                                            } else {
+                                                                "辅助功能未授权"
+                                                            })
+                                                            .text_color(p.t1);
+                                                        });
+                                                    if !ax_trusted {
+                                                        ui.row()
+                                                            .style(Style::row().gap(6.0))
+                                                            .children(|ui| {
+                                                                if ui
+                                                                    .button("请求授权")
+                                                                    .small()
+                                                                    .clicked()
+                                                                {
+                                                                    action = ManagerAction::RequestAccessibility;
+                                                                }
+                                                                if ui
+                                                                    .button("打开设置")
+                                                                    .ghost()
+                                                                    .small()
+                                                                    .clicked()
+                                                                {
+                                                                    action = ManagerAction::OpenAccessibilitySettings;
+                                                                }
+                                                            });
+                                                    }
+                                                });
+                                            #[cfg(not(target_os = "macos"))]
+                                            {
+                                                let _ = ax_trusted;
+                                            }
+                                            ui.row()
+                                                .style(
+                                                    Style::row()
+                                                        .w_fill()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap(10.0),
+                                                )
+                                                .children(|ui| {
+                                                    ui.text("快选弹窗").text_color(p.t1);
+                                                    if shortcut_recorder(
+                                                        ui,
+                                                        p,
+                                                        &mut self.recording_shortcut,
+                                                        RecordingShortcut::Picker,
+                                                        &mut self.settings_draft.picker_shortcut,
+                                                        "mod-shift-v",
+                                                    ) {
+                                                        dirty = true;
+                                                    }
+                                                });
+                                        }
+                                        1 => {
+                                            if ui
+                                                .switch(
+                                                    &mut self.settings_draft.launch_at_login,
+                                                    "登录时自动启动",
+                                                )
+                                                .changed()
+                                            {
+                                                dirty = true;
+                                            }
+                                            if ui
+                                                .switch(
+                                                    &mut self.settings_draft.show_image_preview,
+                                                    "列表显示图片预览",
+                                                )
+                                                .changed()
+                                            {
+                                                dirty = true;
+                                            }
+                                            if ui
+                                                .switch(
+                                                    &mut self.settings_draft.auto_paste,
+                                                    "回车自动粘贴",
+                                                )
+                                                .changed()
+                                            {
+                                                dirty = true;
+                                            }
+                                        }
+                                        _ => {
+                                            ui.row()
+                                                .style(Style::row().w_fill().items_center().gap(8.0))
+                                                .children(|ui| {
+                                                    if ui
+                                                        .button("选择 JSON 文件")
+                                                        .icon(IconName::Upload)
+                                                        .primary()
+                                                        .small()
+                                                        .clicked()
+                                                    {
+                                                        ui.show_file_dialog(
+                                                            "onboarding_import_json",
+                                                            FileDialog::open_file()
+                                                                .title("选择 Cliply 通用数据文件")
+                                                                .filter("JSON 文件", &["json"]),
+                                                        );
+                                                    }
+                                                    if ui
+                                                        .button("保存模板")
+                                                        .icon(IconName::FileJson)
+                                                        .ghost()
+                                                        .small()
+                                                        .clicked()
+                                                    {
+                                                        ui.show_file_dialog(
+                                                            "onboarding_save_template",
+                                                            FileDialog::save_file()
+                                                                .title("保存通用导入模板")
+                                                                .file_name("cliply-template.json")
+                                                                .filter("JSON 文件", &["json"]),
+                                                        );
+                                                    }
+                                                });
+                                            if let Some(ref preview) = self.pending_import_preview {
+                                                render_import_preview_strip(
+                                                    ui,
+                                                    p,
+                                                    preview,
+                                                    &mut confirm_import_path,
+                                                    &mut clear_import_preview,
+                                                );
+                                            }
+                                        }
+                                    });
+
+                                ui.row()
+                                    .style(
+                                        Style::row()
+                                            .w_fill()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(8.0),
+                                    )
+                                    .children(|ui| {
+                                        if ui.button("跳过").ghost().small().clicked() {
+                                            action = ManagerAction::CompleteOnboarding;
+                                        }
+                                        ui.row()
+                                            .style(Style::row().items_center().gap(8.0))
+                                            .children(|ui| {
+                                                if step > 0
+                                                    && ui
+                                                        .button("上一步")
+                                                        .ghost()
+                                                        .small()
+                                                        .clicked()
+                                                {
+                                                    self.onboarding_step = step - 1;
+                                                }
+                                                if step < 2 {
+                                                    if ui
+                                                        .button("下一步")
+                                                        .primary()
+                                                        .small()
+                                                        .clicked()
+                                                    {
+                                                        self.onboarding_step = step + 1;
+                                                    }
+                                                } else if ui
+                                                    .button("开始使用")
+                                                    .primary()
+                                                    .small()
+                                                    .clicked()
+                                                {
+                                                    action = ManagerAction::CompleteOnboarding;
+                                                }
+                                            });
+                                    });
+                            });
+                    });
+            });
+
+        if clear_import_preview {
+            self.pending_import_preview = None;
+        } else if let Some(path) = confirm_import_path {
+            action = ManagerAction::ConfirmExchangeImport(path);
+        }
+
+        if !matches!(action, ManagerAction::None) {
+            return action;
+        }
         if dirty {
             return ManagerAction::UpdateSettings(Box::new(self.settings_draft.clone()));
         }
@@ -2496,7 +2990,10 @@ impl ManagerState {
                                     });
                             });
                         if ui
-                            .switch(&mut self.settings_draft.show_image_preview, "显示图片预览")
+                            .switch(
+                                &mut self.settings_draft.show_image_preview,
+                                "列表显示图片预览",
+                            )
                             .changed()
                         {
                             dirty = true;
@@ -3229,7 +3726,7 @@ impl ManagerState {
                             if ui
                                 .switch(
                                     &mut self.settings_draft.sync.sync_pinned,
-                                    "同步置顶文本与链接",
+                                    "同步收藏文本与链接",
                                 )
                                 .changed()
                             {
@@ -3420,7 +3917,7 @@ fn sync_counts_summary(snap: &SyncRuntimeSnapshot) -> String {
     }
     let mut parts = Vec::with_capacity(3);
     if snap.synced_pinned_count > 0 {
-        parts.push(format!("置顶 {}", snap.synced_pinned_count));
+        parts.push(format!("收藏 {}", snap.synced_pinned_count));
     }
     if snap.synced_history_count > 0 {
         parts.push(format!("文本 {}", snap.synced_history_count));
@@ -3660,5 +4157,56 @@ fn stat_tile(ui: &mut Ui<'_>, p: InkPalette, card_bg: Color, label: &str, value:
         .children(|ui| {
             ui.text(label).text_sm().text_color(p.t3);
             ui.text(value).font_semibold().text_color(p.t1);
+        });
+}
+
+fn render_import_preview_strip(
+    ui: &mut Ui<'_>,
+    p: InkPalette,
+    preview: &ImportPreview,
+    confirm_path: &mut Option<PathBuf>,
+    cancel: &mut bool,
+) {
+    let file_name = preview
+        .path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("导入文件");
+    let summary = format!(
+        "{file_name} · 新增 {}（文本 {} / 图片 {} / 文件 {}，收藏 {}）· 重复 {} · 跳过 {}",
+        preview.new_count,
+        preview.text_count,
+        preview.image_count,
+        preview.file_count,
+        preview.favorite_count,
+        preview.duplicate_count,
+        preview.skipped_count,
+    );
+    ui.row()
+        .style(
+            Style::row()
+                .w_fill()
+                .flex_wrap()
+                .p(10.0)
+                .items_center()
+                .justify_between()
+                .gap_x(10.0)
+                .gap_y(6.0)
+                .bg(p.s3)
+                .rounded(8.0),
+        )
+        .children(|ui| {
+            ui.text(summary).text_sm().text_color(p.t2);
+            ui.row()
+                .style(Style::row().items_center().gap(6.0))
+                .children(|ui| {
+                    if ui.button("取消").ghost().small().clicked() {
+                        *cancel = true;
+                    }
+                    if preview.total_items > 0 && ui.button("确认导入").primary().small().clicked()
+                    {
+                        *confirm_path = Some(preview.path.clone());
+                    }
+                });
         });
 }

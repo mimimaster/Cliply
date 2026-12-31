@@ -1,5 +1,6 @@
 pub mod blobs;
 pub mod db;
+pub mod exchange;
 pub mod settings;
 pub mod stickers;
 
@@ -37,12 +38,16 @@ impl ClipboardStore {
         ensure_private_dir(data_dir)?;
 
         let settings_path = data_dir.join("settings.json");
-        let settings = load_settings(&settings_path)?;
+        let settings_existed = settings_path.is_file();
+        let mut settings = load_settings(&settings_path)?;
 
         let blobs = BlobStore::open(data_dir)?;
         let _ = blobs.cleanup_tmp()?;
 
         let mut db = ClipboardDb::open(&data_dir.join("cliply.db"), &blobs)?;
+        if !settings_existed && db.stats().is_ok_and(|s| s.total_items == 0) {
+            settings.onboarding_completed = false;
+        }
         // Enforce max_items cap on startup (O(1) when within quota) before cleaning any orphan blobs.
         let _ = db.enforce_startup_max_items(settings.max_items, &blobs);
         // Self-heal orphan files left by any previous crash so they never starve disk quota.
@@ -465,6 +470,41 @@ impl ClipboardStore {
             ..
         } = *inner;
         db.purge_thumbs_and_clear_refs(blobs)
+    }
+
+    pub fn preview_exchange_import(&self, path: &Path) -> Result<exchange::ImportPreview, String> {
+        let inner = self.lock_inner();
+        exchange::preview_import(&inner.db, path, &inner.settings)
+    }
+
+    pub fn import_exchange_json(&self, path: &Path) -> Result<exchange::ImportReport, String> {
+        let mut inner = self.lock_inner();
+        let StoreInner {
+            ref mut db,
+            ref blobs,
+            ref settings,
+            ..
+        } = *inner;
+        exchange::execute_import(db, blobs, path, settings)
+    }
+
+    pub fn export_exchange_json(
+        &self,
+        path: &Path,
+        include_images: bool,
+    ) -> Result<exchange::ExportReport, String> {
+        let inner = self.lock_inner();
+        exchange::export_to_json(
+            &inner.db,
+            &inner.blobs,
+            path,
+            &inner.settings,
+            include_images,
+        )
+    }
+
+    pub fn write_exchange_template(path: &Path) -> Result<(), String> {
+        exchange::write_template_json(path)
     }
 
     pub fn gc_orphans(&self) -> Result<usize, String> {

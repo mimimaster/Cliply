@@ -1332,7 +1332,7 @@ impl CliplyApp {
             m.preview_bitmap = None;
             m.detail = Some(detail.clone());
         }
-        if is_img && self.store.settings().show_image_preview {
+        if is_img {
             self.schedule_preview_decode(&detail, true);
         }
     }
@@ -1350,7 +1350,7 @@ impl CliplyApp {
             p.preview_bitmap = None;
             p.preview_detail = Some(detail.clone());
         }
-        if is_img && self.store.settings().show_image_preview {
+        if is_img {
             self.schedule_preview_decode(&detail, false);
         }
     }
@@ -1519,7 +1519,6 @@ impl CliplyApp {
                     || saved.retention_days != prev.retention_days
                     || saved.max_disk_mb != prev.max_disk_mb;
                 let preview_disabled = prev.show_image_preview && !saved.show_image_preview;
-                let preview_enabled = !prev.show_image_preview && saved.show_image_preview;
                 if let Ok(mut guard) = self.shared_settings.lock() {
                     *guard = saved.clone();
                 }
@@ -1530,10 +1529,11 @@ impl CliplyApp {
                     self.reconcile_sync(&saved, self.waker.clone());
                 }
                 if preview_disabled {
-                    self.invalidate_media_state(false);
-                } else if preview_enabled {
-                    if let Some(sel_id) = self.manager.as_ref().and_then(|m| m.selected_id) {
-                        self.load_manager_detail(sel_id);
+                    let next_gen = self.thumbs.reset_generation();
+                    self.inflight_thumbs.clear();
+                    self.failed_thumbs.clear();
+                    if let Some(worker) = self.media_worker.as_ref() {
+                        worker.set_generation(next_gen);
                     }
                 }
                 let sync_snap = self.sync_snapshot();
@@ -1703,8 +1703,8 @@ impl App for CliplyApp {
                         let res = self.clear_scope_and_refresh(ClearScope::AllUnpinned);
                         if let Some(m) = self.manager.as_mut() {
                             m.toast_message = Some(match res {
-                                Ok(0) => "没有可清理的非置顶记录".to_string(),
-                                Ok(n) => format!("已清理 {n} 条非置顶记录（已保留置顶）"),
+                                Ok(0) => "没有可清理的非收藏记录".to_string(),
+                                Ok(n) => format!("已清理 {n} 条非收藏记录（已保留收藏）"),
                                 Err(err) => err,
                             });
                         }
@@ -2008,6 +2008,7 @@ impl App for CliplyApp {
             let desired_tab = self.pending_open_manager_tab.take();
             self.open_manager(app);
             if let (Some(tab), Some(m)) = (desired_tab, self.manager.as_mut()) {
+                m.onboarding_mode = false;
                 m.tab = tab;
             }
         }
@@ -2174,6 +2175,19 @@ impl App for CliplyApp {
                         });
                     }
                 }
+                PickerAction::ToggleImagePreview => {
+                    let mut next = self.store.settings();
+                    next.show_image_preview = !next.show_image_preview;
+                    let enabled = next.show_image_preview;
+                    self.apply_settings(next);
+                    if let Some(p) = self.picker.as_mut() {
+                        p.status_hint = Some(if enabled {
+                            "已开启：列表图片预览".to_string()
+                        } else {
+                            "已关闭：列表图片预览".to_string()
+                        });
+                    }
+                }
                 PickerAction::RequestAccessibility => {
                     let _ = platform::ax_request_trust();
                     platform::open_accessibility_settings();
@@ -2208,8 +2222,8 @@ impl App for CliplyApp {
                     let res = self.clear_scope_and_refresh(ClearScope::AllUnpinned);
                     if let Some(p) = self.picker.as_mut() {
                         p.status_hint = Some(match res {
-                            Ok(0) => "没有可清空的非置顶记录".to_string(),
-                            Ok(n) => format!("已清空 {n} 条（已保留置顶）"),
+                            Ok(0) => "没有可清空的非收藏记录".to_string(),
+                            Ok(n) => format!("已清空 {n} 条（已保留收藏）"),
                             Err(err) => err,
                         });
                     }
@@ -2378,9 +2392,9 @@ impl App for CliplyApp {
                     let res = self.clear_scope_and_refresh(scope);
                     if let Some(m) = self.manager.as_mut() {
                         m.toast_message = Some(match res {
-                            Ok(0) => format!("{}内没有可清理的非置顶记录", scope.label_zh()),
+                            Ok(0) => format!("{}内没有可清理的非收藏记录", scope.label_zh()),
                             Ok(n) => {
-                                format!("已清理 {n} 条（{}，已保留置顶）", scope.label_zh())
+                                format!("已清理 {n} 条（{}，已保留收藏）", scope.label_zh())
                             }
                             Err(err) => err,
                         });
@@ -2404,6 +2418,83 @@ impl App for CliplyApp {
                 },
                 ManagerAction::OpenDataDir => {
                     let _ = platform::open_path(self.store.data_dir());
+                }
+                ManagerAction::PreviewExchangeImport(path) => {
+                    match self.store.preview_exchange_import(&path) {
+                        Ok(preview) => {
+                            if let Some(m) = self.manager.as_mut() {
+                                m.pending_import_preview = Some(preview);
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(m) = self.manager.as_mut() {
+                                m.pending_import_preview = None;
+                                m.toast_message = Some(err);
+                            }
+                        }
+                    }
+                }
+                ManagerAction::ConfirmExchangeImport(path) => {
+                    match self.store.import_exchange_json(&path) {
+                        Ok(report) => {
+                            if let Some(m) = self.manager.as_mut() {
+                                m.pending_import_preview = None;
+                                m.toast_message = Some(format!(
+                                    "导入完成：新增 {} 条，重复 {} 条，跳过 {} 条",
+                                    report.imported, report.duplicates, report.skipped
+                                ));
+                            }
+                            self.refresh_manager();
+                            self.refresh_picker();
+                        }
+                        Err(err) => {
+                            if let Some(m) = self.manager.as_mut() {
+                                m.toast_message = Some(err);
+                            }
+                        }
+                    }
+                }
+                ManagerAction::ExportExchange {
+                    path,
+                    include_images,
+                } => match self.store.export_exchange_json(&path, include_images) {
+                    Ok(report) => {
+                        if let Some(m) = self.manager.as_mut() {
+                            m.toast_message = Some(if report.skipped_images > 0 {
+                                format!(
+                                    "已导出 {} 条记录（跳过 {} 张图片）",
+                                    report.exported, report.skipped_images
+                                )
+                            } else {
+                                format!("已导出 {} 条记录", report.exported)
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(m) = self.manager.as_mut() {
+                            m.toast_message = Some(err);
+                        }
+                    }
+                },
+                ManagerAction::SaveExchangeTemplate(path) => {
+                    let msg = match ClipboardStore::write_exchange_template(&path) {
+                        Ok(()) => "已保存通用导入模板".to_string(),
+                        Err(err) => err,
+                    };
+                    if let Some(m) = self.manager.as_mut() {
+                        m.toast_message = Some(msg);
+                    }
+                }
+                ManagerAction::CompleteOnboarding => {
+                    let mut next = self.store.settings();
+                    next.onboarding_completed = true;
+                    let _ = self.apply_settings_inner(next, false);
+                    if let Some(m) = self.manager.as_mut() {
+                        m.onboarding_mode = false;
+                        m.pending_import_preview = None;
+                        m.tab = ManagerTab::History;
+                    }
+                    self.refresh_manager();
                 }
                 ManagerAction::UpdateSettings(next) => {
                     let outcome = self.apply_settings(*next);
@@ -2777,17 +2868,31 @@ pub fn run_app() -> Result<(), cpui::Error> {
         options = options.fonts(font_set);
     }
     let mut app = CliplyApp::new(store, instance_guard);
+    let mut explicit_window_arg = false;
     for arg in &args {
         match arg.as_str() {
-            "--picker" => app.pending_open_picker = true,
-            "--stickers" => app.pending_open_stickers = true,
-            "--manager" => app.pending_open_manager = true,
+            "--picker" => {
+                app.pending_open_picker = true;
+                explicit_window_arg = true;
+            }
+            "--stickers" => {
+                app.pending_open_stickers = true;
+                explicit_window_arg = true;
+            }
+            "--manager" => {
+                app.pending_open_manager = true;
+                explicit_window_arg = true;
+            }
             "--settings" => {
                 app.pending_open_manager = true;
                 app.pending_open_manager_tab = Some(ManagerTab::Settings);
+                explicit_window_arg = true;
             }
             _ => {}
         }
+    }
+    if !explicit_window_arg && !s.onboarding_completed {
+        app.pending_open_manager = true;
     }
     cpui::run_in_background(options, app)
 }

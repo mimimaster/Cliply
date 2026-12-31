@@ -26,6 +26,7 @@ pub enum PickerAction {
     },
     ToggleAutoPaste,
     TogglePreferPlain,
+    ToggleImagePreview,
     RequestAccessibility,
     TogglePin {
         id: i64,
@@ -110,16 +111,6 @@ impl PickerState {
 
     pub fn selected_id(&self) -> Option<i64> {
         self.items.get(self.selected_index).map(|i| i.id)
-    }
-
-    fn sync_filter_preview(&mut self, show_image_preview: bool) {
-        // Preview drawer stays closed by default across all filters (including Image) and opens
-        // only on explicit user toggle; close any open drawer if image preview is disabled.
-        if !show_image_preview && self.filter == FilterKind::Image && self.show_preview {
-            self.show_preview = false;
-            self.preview_bitmap = None;
-            self.preview_detail = None;
-        }
     }
 
     pub fn apply_page(&mut self, items: Vec<ItemSummary>, total_count: usize, revision: u64) {
@@ -258,7 +249,6 @@ impl PickerState {
                 self.filter = FILTERS[(idx + FILTERS.len() - 1) % FILTERS.len()];
                 self.selected_index = 0;
                 self.scroll_pending = true;
-                self.sync_filter_preview(show_image_preview);
                 action = PickerAction::QueryChanged;
             } else if is_cmd_right || is_ctrl_tab {
                 let _ = ui.take_key(Key::Right);
@@ -267,7 +257,6 @@ impl PickerState {
                 self.filter = FILTERS[(idx + 1) % FILTERS.len()];
                 self.selected_index = 0;
                 self.scroll_pending = true;
-                self.sync_filter_preview(show_image_preview);
                 action = PickerAction::QueryChanged;
             } else if ui.take_key(Key::Escape) {
                 if self.show_preview {
@@ -283,9 +272,7 @@ impl PickerState {
                     self.scroll_pending = true;
                     if self.show_preview {
                         if let Some(item) = self.items.get(self.selected_index) {
-                            if show_image_preview || item.kind != ItemKind::Image {
-                                action = PickerAction::RequestPreview { id: item.id };
-                            }
+                            action = PickerAction::RequestPreview { id: item.id };
                         }
                     }
                 }
@@ -295,9 +282,7 @@ impl PickerState {
                     self.scroll_pending = true;
                     if self.show_preview {
                         if let Some(item) = self.items.get(self.selected_index) {
-                            if show_image_preview || item.kind != ItemKind::Image {
-                                action = PickerAction::RequestPreview { id: item.id };
-                            }
+                            action = PickerAction::RequestPreview { id: item.id };
                         }
                     }
                 }
@@ -306,22 +291,14 @@ impl PickerState {
                 || (self.query.is_empty() && ui.take_key(Key::Space))
             {
                 let _ = ui.take_key(Key::Space);
-                let selected_is_image = self
-                    .items
-                    .get(self.selected_index)
-                    .is_some_and(|i| i.kind == ItemKind::Image);
-                if !self.show_preview && selected_is_image && !show_image_preview {
-                    // Image preview disabled in settings.
-                } else {
-                    self.show_preview = !self.show_preview;
-                    if self.show_preview {
-                        if let Some(id) = self.selected_id() {
-                            action = PickerAction::RequestPreview { id };
-                        }
-                    } else {
-                        self.preview_bitmap = None;
-                        self.preview_detail = None;
+                self.show_preview = !self.show_preview;
+                if self.show_preview {
+                    if let Some(id) = self.selected_id() {
+                        action = PickerAction::RequestPreview { id };
                     }
+                } else {
+                    self.preview_bitmap = None;
+                    self.preview_detail = None;
                 }
             } else if self.query.is_empty()
                 && (is_alt_backspace || is_alt_delete || is_cmd_backspace || is_cmd_delete)
@@ -330,7 +307,7 @@ impl PickerState {
                 let _ = ui.take_key(Key::Delete);
                 if let Some(item) = self.items.get(self.selected_index) {
                     if item.pinned {
-                        self.status_hint = Some("置顶记录受保护：请先 ⌘P 取消置顶".to_string());
+                        self.status_hint = Some("收藏记录受保护：请先 ⌘P 取消收藏".to_string());
                     } else {
                         action = PickerAction::Delete { id: item.id };
                     }
@@ -431,6 +408,25 @@ impl PickerState {
                         }
                         if ui
                             .button("")
+                            .icon(if show_image_preview {
+                                IconName::Eye
+                            } else {
+                                IconName::EyeOff
+                            })
+                            .icon_only()
+                            .ghost()
+                            .small()
+                            .tooltip(if show_image_preview {
+                                "隐藏列表图片预览"
+                            } else {
+                                "显示列表图片预览"
+                            })
+                            .clicked()
+                        {
+                            action = PickerAction::ToggleImagePreview;
+                        }
+                        if ui
+                            .button("")
                             .icon(IconName::Settings)
                             .icon_only()
                             .ghost()
@@ -450,7 +446,6 @@ impl PickerState {
                         if filter_bar(ui, &mut self.filter) {
                             self.selected_index = 0;
                             self.scroll_pending = true;
-                            self.sync_filter_preview(show_image_preview);
                             action = PickerAction::QueryChanged;
                         }
                         if paused {
@@ -591,67 +586,61 @@ impl PickerState {
                 // 4. Optional lightweight preview drawer (flat s3 tone, zero borders)
                 if self.show_preview {
                     if let Some(item) = self.items.get(self.selected_index) {
-                        if !(item.kind == ItemKind::Image && !show_image_preview) {
-                            let drawer_max_h = if item.kind == ItemKind::Image {
-                                194.0
-                            } else {
-                                168.0
-                            };
-                            ui.column()
-                                .style(
-                                    Style::column()
-                                        .w_fill()
-                                        .max_h(drawer_max_h)
-                                        .p(10.0)
-                                        .gap(6.0)
-                                        .bg(p.s3),
-                                )
-                                .children(|ui| {
-                                    ui.row()
-                                        .style(
-                                            Style::row().w_fill().items_center().justify_between(),
-                                        )
-                                        .children(|ui| {
-                                            ui.text(item.kind.label_zh())
-                                                .text_sm()
-                                                .font_medium()
-                                                .text_color(p.zhu);
-                                            ui.text(format_bytes(item.byte_size))
-                                                .text_sm()
-                                                .text_color(p.t3);
-                                        });
-                                    match item.kind {
-                                        ItemKind::Image => {
-                                            if let Some(ref bmp) = self.preview_bitmap {
-                                                ui.image(bmp).size(356.0, 148.0);
-                                            } else {
-                                                ui.text("正在加载预览…").text_sm().text_color(p.t3);
-                                            }
+                        let drawer_max_h = if item.kind == ItemKind::Image {
+                            194.0
+                        } else {
+                            168.0
+                        };
+                        ui.column()
+                            .style(
+                                Style::column()
+                                    .w_fill()
+                                    .max_h(drawer_max_h)
+                                    .p(10.0)
+                                    .gap(6.0)
+                                    .bg(p.s3),
+                            )
+                            .children(|ui| {
+                                ui.row()
+                                    .style(Style::row().w_fill().items_center().justify_between())
+                                    .children(|ui| {
+                                        ui.text(item.kind.label_zh())
+                                            .text_sm()
+                                            .font_medium()
+                                            .text_color(p.zhu);
+                                        ui.text(format_bytes(item.byte_size))
+                                            .text_sm()
+                                            .text_color(p.t3);
+                                    });
+                                match item.kind {
+                                    ItemKind::Image => {
+                                        if let Some(ref bmp) = self.preview_bitmap {
+                                            ui.image(bmp).size(356.0, 148.0);
+                                        } else {
+                                            ui.text("正在加载预览…").text_sm().text_color(p.t3);
                                         }
-                                        ItemKind::File => {
-                                            if let Some(ref detail) = self.preview_detail {
-                                                ui.scroll().h(112.0).children(|ui| {
-                                                    for fp in &detail.file_paths {
-                                                        ui.text(fp.as_str())
-                                                            .text_sm()
-                                                            .text_color(p.t2);
-                                                    }
-                                                });
-                                            }
-                                        }
-                                        ItemKind::Text | ItemKind::Link => {
-                                            let preview_text = self
-                                                .preview_detail
-                                                .as_ref()
-                                                .and_then(|d| d.text.as_deref())
-                                                .unwrap_or(item.title.as_str());
-                                            ui.scroll().h(116.0).children(|ui| {
-                                                ui.text(preview_text).text_sm().text_color(p.t1);
+                                    }
+                                    ItemKind::File => {
+                                        if let Some(ref detail) = self.preview_detail {
+                                            ui.scroll().h(112.0).children(|ui| {
+                                                for fp in &detail.file_paths {
+                                                    ui.text(fp.as_str()).text_sm().text_color(p.t2);
+                                                }
                                             });
                                         }
                                     }
-                                });
-                        }
+                                    ItemKind::Text | ItemKind::Link => {
+                                        let preview_text = self
+                                            .preview_detail
+                                            .as_ref()
+                                            .and_then(|d| d.text.as_deref())
+                                            .unwrap_or(item.title.as_str());
+                                        ui.scroll().h(116.0).children(|ui| {
+                                            ui.text(preview_text).text_sm().text_color(p.t1);
+                                        });
+                                    }
+                                }
+                            });
                     }
                 }
 
@@ -686,7 +675,7 @@ impl PickerState {
                                         .button("清空")
                                         .ghost()
                                         .small()
-                                        .tooltip("一键清空历史（保留置顶）")
+                                        .tooltip("一键清空历史（保留收藏）")
                                         .clicked()
                                 {
                                     action = PickerAction::ClearUnpinned;
@@ -801,15 +790,15 @@ fn render_picker_row(
                         .truncate();
                 });
 
-            // Right indicators: pin icon button + Cmd+1..9 shortcut hint
+            // Right indicators: favorite icon button + Cmd+1..9 shortcut hint
             if item.pinned {
                 if ui
                     .button("")
-                    .icon(IconName::Pin)
+                    .icon(IconName::Star)
                     .icon_only()
                     .ghost()
                     .small()
-                    .tooltip("取消置顶 (⌘P)")
+                    .tooltip("取消收藏 (⌘P)")
                     .clicked()
                 {
                     pin_toggled = true;

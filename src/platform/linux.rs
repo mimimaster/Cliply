@@ -163,7 +163,7 @@ fn build_tray_menu(paused: bool, ignore_next: bool, update_version: Option<&str>
             },
         ))
         .separator()
-        .item(TrayItem::new("clear_unpinned", "清空全部非置顶"))
+        .item(TrayItem::new("clear_unpinned", "清空全部非收藏"))
         .separator()
         .item(TrayItem::new("quit", "退出 Cliply"))
 }

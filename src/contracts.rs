@@ -109,7 +109,7 @@ impl FilterKind {
             Self::Text => "文本",
             Self::Image => "图片",
             Self::File => "文件",
-            Self::Pinned => "置顶",
+            Self::Pinned => "收藏",
         }
     }
 }
@@ -154,7 +154,7 @@ impl ClearScope {
         match self {
             Self::Last5Minutes => "近 5 分钟",
             Self::Last15Minutes => "近 15 分钟",
-            Self::AllUnpinned => "全部非置顶",
+            Self::AllUnpinned => "全部非收藏",
         }
     }
 }
@@ -291,6 +291,7 @@ pub struct AppSettings {
     pub auto_check_updates: bool,
     pub skipped_update_version: Option<String>,
     pub last_update_check_ms: Option<i64>,
+    pub onboarding_completed: bool,
     pub sync: SyncSettings,
 }
 
@@ -332,6 +333,7 @@ impl Default for AppSettings {
             auto_check_updates: true,
             skipped_update_version: None,
             last_update_check_ms: None,
+            onboarding_completed: true,
             sync: SyncSettings::default(),
         }
     }
@@ -549,7 +551,7 @@ impl IngestRejectReason {
             Self::DisabledBySettings => "已关闭此类型记录",
             Self::TooLarge => "超出单条体积上限，已跳过",
             Self::InvalidImage => "图片异常或尺寸超限，已跳过",
-            Self::QuotaBlockedByPinned => "存储已满且全是置顶项，已拒收新内容",
+            Self::QuotaBlockedByPinned => "存储已满且全是收藏项，已拒收新内容",
             Self::StalePolicy => "隐私规则已变更，旧内容已丢弃",
             Self::Paused => "已暂停记录",
             Self::IgnoredSource => "来源应用在忽略名单中",

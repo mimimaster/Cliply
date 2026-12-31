@@ -240,15 +240,20 @@ fn picker_respects_disabled_image_preview() {
         "Thumbnail decodes must be skipped when image preview is disabled"
     );
 
-    // Space on selected image row must not open image preview.
+    // Space on selected image row still opens explicit on-demand detail preview even when list thumbnails are hidden.
     app.actions.clear();
     ctx.input.push_key(Key::Space);
     ctx.frame(&mut target, &mut app);
-    assert!(!app.picker.show_preview);
-    assert!(!app
+    assert!(app.picker.show_preview);
+    assert!(app
         .actions
         .iter()
-        .any(|a| matches!(a, PickerAction::RequestPreview { .. })));
+        .any(|a| matches!(a, PickerAction::RequestPreview { id: 10 })));
+
+    // Close preview drawer before checking FilterKind::Image switch.
+    ctx.input.push_key(Key::Escape);
+    ctx.frame(&mut target, &mut app);
+    assert!(!app.picker.show_preview);
 
     // Switching to FilterKind::Image must not auto-open preview when disabled.
     app.picker.filter = FilterKind::Text;

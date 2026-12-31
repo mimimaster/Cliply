@@ -1408,7 +1408,7 @@ fn build_menu(
         },
     );
     menu.addItem(&NSMenuItem::separatorItem(mtm));
-    add_item("clear", "清空历史（保留置顶）");
+    add_item("clear", "清空历史（保留收藏）");
     menu.addItem(&NSMenuItem::separatorItem(mtm));
     add_item("quit", "退出 Cliply");
     menu

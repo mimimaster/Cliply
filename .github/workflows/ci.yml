@@ -18,15 +18,13 @@ env:
   CLIPLY_DISABLE_UPDATE_CHECK: "1"
 
 jobs:
+  # macOS checks and signed builds are handled locally; GitHub Actions runs Windows & Linux.
   check:
     name: ${{ matrix.name }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: macOS (arm64)
-            os: macos-15
-            linux: false
           - name: Windows (x64)
             os: windows-latest
             linux: false

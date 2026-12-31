@@ -726,7 +726,7 @@ impl ClipboardDb {
                     created_at_ms, last_used_at_ms, has_rich_format, file_count
              FROM items
              {where_sql}
-             ORDER BY pinned DESC, last_used_at_ms DESC, id DESC
+             ORDER BY last_used_at_ms DESC, id DESC
              LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
         );
 
@@ -1800,6 +1800,226 @@ impl ClipboardDb {
             }
         }
     }
+
+    pub fn list_all_item_ids(&self) -> Result<Vec<i64>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM items ORDER BY created_at_ms ASC, id ASC")
+            .map_err(|err| format!("查询导出条目列表失败: {err}"))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, i64>(0))
+            .map_err(|err| format!("执行导出条目查询失败: {err}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| format!("读取导出条目 ID 失败: {err}"))?;
+        Ok(rows)
+    }
+
+    pub fn has_content_hash(&self, content_hash: &str) -> Result<bool, String> {
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT id FROM items WHERE content_hash = ?1",
+                params![content_hash],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| format!("查重失败: {err}"))?;
+        Ok(found.is_some())
+    }
+
+    pub fn preview_import_hash(
+        &self,
+        payload: CapturePayload,
+        settings: &AppSettings,
+    ) -> Result<(ItemKind, String), IngestRejectReason> {
+        let mut import_settings = settings.clone();
+        import_settings.save_text = true;
+        import_settings.save_images = true;
+        import_settings.save_files = true;
+        let prepared = prepare_item(payload, &import_settings)?;
+        Ok((prepared.kind, prepared.content_hash))
+    }
+
+    pub fn import_record(
+        &mut self,
+        input: ImportRecordInput,
+        settings: &AppSettings,
+        blobs: &BlobStore,
+    ) -> Result<ImportItemOutcome, String> {
+        let mut import_settings = settings.clone();
+        import_settings.save_text = true;
+        import_settings.save_images = true;
+        import_settings.save_files = true;
+
+        let prepared = match prepare_item(input.payload, &import_settings) {
+            Ok(item) => item,
+            Err(_) => return Ok(ImportItemOutcome::Skipped),
+        };
+
+        let existing: Option<(i64, i64)> = self
+            .conn
+            .query_row(
+                "SELECT id, pinned FROM items WHERE content_hash = ?1",
+                params![prepared.content_hash],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|err| format!("导入查重失败: {err}"))?;
+
+        if let Some((id, existing_pinned)) = existing {
+            if input.favorite && existing_pinned == 0 {
+                let updated = self
+                    .conn
+                    .execute("UPDATE items SET pinned = 1 WHERE id = ?1", params![id])
+                    .map_err(|err| format!("导入更新收藏状态失败: {err}"))?;
+                if updated > 0 {
+                    self.revision = self.revision.saturating_add(1);
+                }
+            }
+            return Ok(ImportItemOutcome::Duplicate);
+        }
+
+        let (tracked_blobs, tracked_thumbs) = self.tracked_storage_bytes()?;
+        let projected_disk = tracked_blobs
+            .saturating_add(tracked_thumbs)
+            .saturating_add(prepared.blob_disk_bytes)
+            .saturating_add(self.db_bytes());
+        if projected_disk > settings.max_disk_bytes() {
+            return Ok(ImportItemOutcome::Skipped);
+        }
+
+        let mut written_blobs = Vec::new();
+        type WrittenRefs = (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let write_res = (|| -> Result<WrittenRefs, String> {
+            let text_ref = match prepared.text_bytes {
+                Some(ref bytes) => {
+                    let rel = format!("{}.txt", prepared.content_hash);
+                    blobs.write_blob(&rel, bytes)?;
+                    written_blobs.push(rel.clone());
+                    Some(rel)
+                }
+                None => None,
+            };
+            let rtf_ref = match prepared.rtf_bytes {
+                Some(ref bytes) => {
+                    let rel = format!("{}.rtf", prepared.content_hash);
+                    blobs.write_blob(&rel, bytes)?;
+                    written_blobs.push(rel.clone());
+                    Some(rel)
+                }
+                None => None,
+            };
+            let html_ref = match prepared.html_bytes {
+                Some(ref bytes) => {
+                    let rel = format!("{}.html", prepared.content_hash);
+                    blobs.write_blob(&rel, bytes)?;
+                    written_blobs.push(rel.clone());
+                    Some(rel)
+                }
+                None => None,
+            };
+            let image_ref = match prepared.image_bytes {
+                Some(ref bytes) => {
+                    let rel = format!("{}.png", prepared.content_hash);
+                    blobs.write_blob(&rel, bytes)?;
+                    written_blobs.push(rel.clone());
+                    Some(rel)
+                }
+                None => None,
+            };
+            Ok((text_ref, rtf_ref, html_ref, image_ref))
+        })();
+
+        let (text_ref, rtf_ref, html_ref, image_ref) = match write_res {
+            Ok(refs) => refs,
+            Err(err) => {
+                cleanup_written_files(blobs, &written_blobs, &[]);
+                return Err(err);
+            }
+        };
+
+        let pinned_i64 = if input.favorite { 1i64 } else { 0i64 };
+        let tx_res: Result<(), String> = (|| {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|err| format!("开启导入事务失败: {err}"))?;
+            tx.execute(
+                "INSERT INTO items (
+                    kind, content_hash, title, subtitle, plain_text,
+                    text_blob, rtf_blob, html_blob, image_blob, thumb_blob, file_paths_json,
+                    source_name, source_bundle_id, pinned, byte_size,
+                    width, height, file_count, has_rich_format,
+                    created_at_ms, last_used_at_ms,
+                    blob_disk_bytes, thumb_disk_bytes
+                ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5,
+                    ?6, ?7, ?8, ?9, NULL, ?10,
+                    ?11, NULL, ?12, ?13,
+                    ?14, ?15, ?16, ?17,
+                    ?18, ?19,
+                    ?20, 0
+                )",
+                params![
+                    prepared.kind.as_str(),
+                    prepared.content_hash,
+                    prepared.title,
+                    prepared.subtitle,
+                    prepared.plain_text,
+                    text_ref,
+                    rtf_ref,
+                    html_ref,
+                    image_ref,
+                    prepared.file_paths_json,
+                    input.source_name,
+                    pinned_i64,
+                    i64_from_u64(prepared.byte_size),
+                    prepared.width.map(i64::from),
+                    prepared.height.map(i64::from),
+                    prepared.file_count as i64,
+                    i64::from(prepared.has_rich_format),
+                    input.created_at_ms,
+                    input.last_used_at_ms,
+                    i64_from_u64(prepared.blob_disk_bytes),
+                ],
+            )
+            .map_err(|err| format!("插入导入条目失败: {err}"))?;
+            tx.commit()
+                .map_err(|err| format!("提交导入事务失败: {err}"))?;
+            Ok(())
+        })();
+
+        match tx_res {
+            Ok(()) => {
+                self.revision = self.revision.saturating_add(1);
+                Ok(ImportItemOutcome::Inserted)
+            }
+            Err(err) => {
+                cleanup_written_files(blobs, &written_blobs, &[]);
+                Err(err)
+            }
+        }
+    }
+}
+
+pub struct ImportRecordInput {
+    pub payload: CapturePayload,
+    pub favorite: bool,
+    pub source_name: Option<String>,
+    pub created_at_ms: i64,
+    pub last_used_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportItemOutcome {
+    Inserted,
+    Duplicate,
+    Skipped,
 }
 
 /// Lightweight projection of a locally pinned or recent text/link item for sync.

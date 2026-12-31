@@ -237,10 +237,11 @@ fn ingest_dedup_pin_and_restart_persistence() {
     assert_eq!(file_detail.summary.file_count, 2);
     assert_eq!(file_detail.missing_files.len(), 1);
 
-    // Pinned item must sort first even though it is older than subsequent items
+    // Favorite item stays in chronological recency order in All (no forced top-pinning)
+    // while remaining protected and filterable under FilterKind::Pinned.
     let ordered = query_all(&store, "", FilterKind::All);
-    assert_eq!(ordered.first().copied(), Some(text_id));
-    assert_eq!(ordered.get(1).copied(), Some(file_id));
+    assert_eq!(ordered.first().copied(), Some(file_id));
+    assert!(ordered.contains(&text_id));
 
     // Filter checks
     assert_eq!(query_all(&store, "", FilterKind::Pinned), vec![text_id]);
@@ -1288,4 +1289,100 @@ fn legacy_v012_db_migrates_atomically_heals_empty_fts_and_keeps_storage_meta_exa
         )
         .unwrap();
     assert_eq!(meta, truth);
+}
+
+#[test]
+fn exchange_export_preview_import_and_path_traversal_guard() {
+    let src_dir = TempDir::new("exchange_src");
+    let dst_dir = TempDir::new("exchange_dst");
+    let io_dir = TempDir::new("exchange_io");
+
+    let src = ClipboardStore::open(src_dir.path()).unwrap();
+    // Fresh empty store starts with onboarding_completed = false.
+    assert!(!src.settings().onboarding_completed);
+
+    let epoch = src.policy_epoch();
+    let text_id = match src
+        .ingest(
+            text_snapshot(
+                "hello exchange",
+                None,
+                Some(b"<b>hi</b>".to_vec()),
+                1_000,
+                epoch,
+            ),
+            epoch,
+        )
+        .unwrap()
+    {
+        IngestOutcome::Inserted { id, .. } => id,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert!(src.toggle_pin(text_id).unwrap());
+    let png = make_solid_png(24, 16, [0x22, 0x66, 0xaa, 0xff]);
+    match src
+        .ingest(
+            CaptureSnapshot {
+                change_count: 2_000,
+                observed_at_ms: 2_000,
+                source: SourceApp {
+                    bundle_id: None,
+                    name: None,
+                },
+                payload: CapturePayload::Image {
+                    png,
+                    width: 24,
+                    height: 16,
+                    thumb_png: None,
+                },
+                policy_epoch: epoch,
+            },
+            epoch,
+        )
+        .unwrap()
+    {
+        IngestOutcome::Inserted { .. } => {}
+        other => panic!("unexpected {other:?}"),
+    };
+
+    let export_path = io_dir.path().join("backup.json");
+    let exported = src.export_exchange_json(&export_path, true).unwrap();
+    assert_eq!(exported.exported, 2);
+    assert_eq!(exported.skipped_images, 0);
+
+    let dst = ClipboardStore::open(dst_dir.path()).unwrap();
+    let preview = dst.preview_exchange_import(&export_path).unwrap();
+    assert_eq!(preview.new_count, 2);
+    assert_eq!(preview.text_count, 1);
+    assert_eq!(preview.image_count, 1);
+    assert_eq!(preview.favorite_count, 1);
+    assert_eq!(preview.duplicate_count, 0);
+
+    let report = dst.import_exchange_json(&export_path).unwrap();
+    assert_eq!(report.imported, 2);
+    assert_eq!(report.duplicates, 0);
+    assert_eq!(report.skipped, 0);
+    assert_eq!(query_all(&dst, "", FilterKind::Pinned).len(), 1);
+    assert_eq!(query_all(&dst, "", FilterKind::Image).len(), 1);
+
+    // Re-importing same file deduplicates cleanly.
+    let second = dst.import_exchange_json(&export_path).unwrap();
+    assert_eq!(second.imported, 0);
+    assert_eq!(second.duplicates, 2);
+
+    // Template file validates cleanly and path traversal images are skipped.
+    let tpl_path = io_dir.path().join("template.json");
+    ClipboardStore::write_exchange_template(&tpl_path).unwrap();
+    let tpl_preview = dst.preview_exchange_import(&tpl_path).unwrap();
+    assert_eq!(tpl_preview.new_count, 2);
+
+    let bad_path = io_dir.path().join("traversal.json");
+    fs::write(
+        &bad_path,
+        r#"{"schema":"cliply.exchange.v1","items":[{"kind":"image","image_path":"../escape.png"}]}"#,
+    )
+    .unwrap();
+    let bad_preview = dst.preview_exchange_import(&bad_path).unwrap();
+    assert_eq!(bad_preview.new_count, 0);
+    assert_eq!(bad_preview.skipped_count, 1);
 }

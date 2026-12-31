@@ -1354,7 +1354,7 @@ fn show_tray_context_menu(hwnd: HWND) {
             },
         );
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
-        add(CMD_CLEAR_UNPINNED, "清空全部非置顶");
+        add(CMD_CLEAR_UNPINNED, "清空全部非收藏");
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         add(CMD_QUIT, "退出 Cliply");
 
